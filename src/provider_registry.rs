@@ -169,6 +169,19 @@ impl ProviderRegistry {
         names.sort();
         names
     }
+
+    /// Every compiled-in provider sorted alphabetically as `(name, default_build)`.
+    /// Includes opt-in providers like `opencode2` (`default_build == false`) so
+    /// build pickers can display and toggle all 12 providers.
+    pub fn installable_builtins() -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = EMBEDDED
+            .iter()
+            .filter_map(|toml_str| toml::from_str::<ProviderDef>(toml_str).ok())
+            .map(|def| (def.provider.name, def.provider.install.default_build))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
 }
 
 /// Returns the builtin providers directory.
@@ -280,5 +293,28 @@ mod tests {
         assert!(reg.get("Codex").is_some());
         assert!(reg.get("GROK").is_some());
         assert!(reg.get("Claude").is_some());
+    }
+
+    #[test]
+    fn installable_builtins_lists_all_sorted_including_optin_opencode2() {
+        let all = ProviderRegistry::installable_builtins();
+        assert!(
+            all.contains(&("opencode".to_string(), true)),
+            "opencode must be default_build=true: {all:?}"
+        );
+        assert!(
+            all.contains(&("opencode2".to_string(), false)),
+            "opencode2 must be present with default_build=false: {all:?}"
+        );
+        assert!(
+            all.windows(2).all(|w| w[0].0 < w[1].0),
+            "installable_builtins must be strictly sorted: {all:?}"
+        );
+        let defaults: Vec<String> = all
+            .iter()
+            .filter(|(_, d)| *d)
+            .map(|(n, _)| n.clone())
+            .collect();
+        assert_eq!(defaults, ProviderRegistry::builtin_names());
     }
 }

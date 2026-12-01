@@ -562,104 +562,69 @@ async fn main() -> Result<()> {
     }
 
     match command {
-        Command::Build { json_progress, ffmpeg, native, rust, glint, lume, no_lume, gpu: build_gpu, providers: providers_flag, from_source, no_cache, update_providers, pull } => {
-            let context_dir = ensure_dockerfile().await?;
-
-            let hyperia_src = context_dir.parent().map(|p| p.join("hyperia").join("bin").join("cli.js"));
-            let mcp_bins_dir = context_dir.join("mcp-bins");
-            let target_dest = mcp_bins_dir.join("hyperia-cli.js");
-
-            // Ensure destination folder exists
-            std::fs::create_dir_all(&mcp_bins_dir).ok();
-
-            let mut copied = false;
-            if let Some(src) = hyperia_src {
-                if src.is_file() {
-                    println!("Copying Hyperia CLI from: {}", src.display());
-                    if std::fs::copy(&src, &target_dest).is_ok() {
-                        copied = true;
-                    }
-                }
-            }
-            if !copied && !target_dest.is_file() {
-                std::fs::write(&target_dest, b"").ok();
-            }
-            // Interactive guidance: a bare `n8 build` on a terminal (no flags)
-            // asks about the optional heavyweight layers instead of silently
-            // shipping CPU-only. Any flag, --json-progress (Hyperia), or a
-            // non-tty skips the prompt and honors the flags as-is.
+        Command::Build { json_progress, lume: _, no_lume, gpu: build_gpu, providers: providers_flag, from_source, no_cache, update_providers, pull, ffmpeg, native, rust, glint } => {
             use std::io::IsTerminal;
-            // GPU comes from the build flag OR the global --gpu (kept for
-            // symmetry with run/interactive); either enables the CUDA layer.
-            let mut gpu = cli.gpu || build_gpu;
-            let mut ffmpeg = ffmpeg;
-            let mut native = native;
-            let mut rust = rust;
-            let mut glint = glint;
-            let mut lume = lume && !no_lume;
-            // Agent CLIs to bake in: --providers flag wins; else the picker
-            // selection; else the config default set (all builtins).
-            let mut selected_providers: Option<Vec<String>> = providers_flag.as_ref().map(|s| {
-                s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()
-            });
+            // Build defaults are REMEMBERED prefs (Config::load_build_prefs:
+            // global ~/.nemesis8/config.toml first, workspace as the first-run
+            // seed). The interactive path edits them in the CLI picker and
+            // persists on confirm; the flag path overrides ONLY the flags that
+            // were actually passed and never writes back (ephemeral, like the
+            // Control Room's build modal). --lume is clap-default-true and so
+            // undetectable: only --no-lume overrides prefs.lume.
+            let (mut prefs, info) = nemesis8::config::Config::load_build_prefs(Some(workspace.as_path()));
             // Show the picker only when NO build knob was passed at all — any
-            // flag (incl. --gpu / --providers) means non-interactive intent.
-            if !json_progress && !gpu && !ffmpeg && !native && !rust && !glint && !no_lume
-                && providers_flag.is_none() && std::io::stdin().is_terminal() {
-                // Ubuntu-installer-style checkbox screen instead of sequential
-                // y/N prompts. Build toolchain defaults to ON — agents that
-                // compile code (cargo, C, node-gyp) need it or linking fails with
-                // "cc not found". GPU/ffmpeg/glint are niche → default off. Agent
-                // CLIs all default ON; uncheck any you don't want installed.
-                match nemesis8::picker::pick_build_options(lume, true, config.rust, false, false, false, &config.providers)? {
-                    Some(opts) => {
-                        lume = opts.lume;
-                        native = opts.native;
-                        rust = opts.rust;
-                        gpu = opts.gpu;
-                        ffmpeg = opts.ffmpeg;
-                        glint = opts.glint;
-                        selected_providers = Some(opts.providers);
+            // flag (incl. --no-cache/--update-providers/--pull/--from-source)
+            // means non-interactive intent on the remembered settings.
+            let interactive = !json_progress && !no_cache && !update_providers && !pull
+                && !from_source && !(cli.gpu || build_gpu) && !ffmpeg && !native
+                && !rust && !glint && !no_lume && providers_flag.is_none()
+                && std::io::stdin().is_terminal();
+            let req = if interactive {
+                let note = if info.sanitized_opencode_conflict {
+                    Some("opencode + opencode2 conflict sanitized: kept opencode")
+                } else if info.seeded_from_workspace {
+                    Some("seeded from workspace config — save or build to store globally")
+                } else {
+                    None
+                };
+                // Ubuntu-installer-style checkbox screen; the picker now starts
+                // from the remembered prefs, so it shows what the LAST build
+                // actually chose instead of hardcoded values.
+                match nemesis8::picker::pick_build_options_with_prefs(
+                    &prefs,
+                    &nemesis8::provider_registry::ProviderRegistry::installable_builtins(),
+                    note,
+                )? {
+                    Some(req) => {
+                        // Persist BEFORE building so a cancelled/failed docker
+                        // run still remembers what was asked for.
+                        if let Err(e) = nemesis8::config::Config::save_build_prefs(&req.prefs) {
+                            eprintln!("[nemesis8] could not save build defaults: {e}");
+                        }
+                        req
                     }
                     None => {
                         println!("Build cancelled.");
                         return Ok(());
                     }
                 }
-            }
-            let mut build_args = config.docker_build_args_with_flags(ffmpeg, gpu, native, rust, glint, lume);
-            if let Some(provs) = selected_providers {
-                build_args.insert("INSTALL_PROVIDERS".to_string(), provs.join(","));
-            }
-            // Cache-refresh controls. Docker freezes the provider-install layer,
-            // so "latest" CLIs (omp/agy/hax) only ever resolve once — a plain
-            // rebuild never updates them, and a base fix (requirements.txt) won't
-            // reach a locally-present nemesis8-base tag. PROVIDERS_REV busts just
-            // the provider layer; __PULL__/__NO_CACHE__ are stripped by the build
-            // runner (not passed as build-args) into --pull / --no-cache.
-            if update_providers || no_cache {
-                build_args.insert(
-                    "PROVIDERS_REV".to_string(),
-                    chrono::Utc::now().timestamp().to_string(),
-                );
-            }
-            if no_cache {
-                build_args.insert("__NO_CACHE__".to_string(), "1".to_string());
-            }
-            if pull || update_providers || no_cache {
-                build_args.insert("__PULL__".to_string(), "1".to_string());
-            }
-            // In-container binaries (nemesis8-entry, -monitor, mcp-bins): download
-            // this release's prebuilt bundle when one exists (skips a multi-minute
-            // cargo compile), else build from source. --from-source / --glint force
-            // a source build. See docs/RELEASING.md (Channel A / C).
-            apply_bins_mode(&mut build_args, from_source || glint).await;
-            if json_progress {
-                docker.build_json_progress(&context_dir, build_args).await?;
             } else {
-                docker.build(&context_dir, build_args).await?;
-                println!("Image built successfully.");
-            }
+                merge_build_flags(
+                    &mut prefs,
+                    cli.gpu || build_gpu,
+                    ffmpeg,
+                    native,
+                    rust,
+                    glint,
+                    no_lume,
+                    providers_flag.as_deref(),
+                );
+                if providers_flag.is_some() && prefs.providers.is_empty() {
+                    anyhow::bail!("--providers must list at least one provider");
+                }
+                nemesis8::config::BuildRunRequest { prefs, update_providers, no_cache }
+            };
+            execute_image_build(&docker, &config, &req, pull, from_source, json_progress).await?;
         }
 
         Command::Run { prompt } => {
@@ -3779,6 +3744,125 @@ fn gather_installed_providers(runtime: &str, image: &str, all: &[String]) -> Vec
 /// Home screen (bare `n8`): the unified picker with a "+ New session" entry on
 /// top of the resume/attach control room. New → launcher → fresh interactive
 /// session; everything else routes through dispatch_pick.
+/// Build the nemesis8 image in-process. Shared by the `n8 build` CLI path and
+/// the Control Room's [ Start build ] detour so the two can't drift: one place
+/// for the Hyperia CLI copy-in, the build-args assembly (layers from
+/// [`nemesis8::config::BuildPrefs`], INSTALL_PROVIDERS, provider-cache busting,
+/// and the pull/no-cache markers passed separately from the build args) and the
+/// docker invocation. `pull`/`from_source`/`json_progress` are CLI-only
+/// concerns; the TUI's `Outcome::Build` passes (false, false, false).
+async fn execute_image_build(
+    docker: &DockerOps,
+    config: &Config,
+    req: &nemesis8::config::BuildRunRequest,
+    pull: bool,
+    from_source: bool,
+    json_progress: bool,
+) -> Result<()> {
+    let context_dir = ensure_dockerfile().await?;
+
+    let hyperia_src = context_dir.parent().map(|p| p.join("hyperia").join("bin").join("cli.js"));
+    let mcp_bins_dir = context_dir.join("mcp-bins");
+    let target_dest = mcp_bins_dir.join("hyperia-cli.js");
+
+    // Ensure destination folder exists
+    std::fs::create_dir_all(&mcp_bins_dir).ok();
+
+    let mut copied = false;
+    if let Some(src) = hyperia_src {
+        if src.is_file() {
+            println!("Copying Hyperia CLI from: {}", src.display());
+            if std::fs::copy(&src, &target_dest).is_ok() {
+                copied = true;
+            }
+        }
+    }
+    if !copied && !target_dest.is_file() {
+        std::fs::write(&target_dest, b"").ok();
+    }
+
+    let prefs = &req.prefs;
+    let mut build_args =
+        config.docker_build_args_with_flags(prefs.ffmpeg, prefs.gpu, prefs.native, prefs.rust, prefs.glint, prefs.lume);
+    if !prefs.providers.is_empty() {
+        build_args.insert("INSTALL_PROVIDERS".to_string(), prefs.providers.join(","));
+    }
+    // Cache-refresh controls. Docker freezes the provider-install layer, so
+    // "latest" CLIs (omp/agy/hax) only ever resolve once — a plain rebuild
+    // never updates them, and a base fix (requirements.txt) won't reach a
+    // locally-present nemesis8-base tag. PROVIDERS_REV busts just the provider
+    // layer; __PULL__/__NO_CACHE__ are stripped by the build runner (not passed
+    // as build-args) into --pull / --no-cache.
+    if req.update_providers || req.no_cache {
+        build_args.insert(
+            "PROVIDERS_REV".to_string(),
+            chrono::Utc::now().timestamp().to_string(),
+        );
+    }
+    if req.no_cache {
+        build_args.insert("__NO_CACHE__".to_string(), "1".to_string());
+    }
+    if pull || req.update_providers || req.no_cache {
+        build_args.insert("__PULL__".to_string(), "1".to_string());
+    }
+    // In-container binaries (nemesis8-entry, -monitor, mcp-bins): download
+    // this release's prebuilt bundle when one exists (skips a multi-minute
+    // cargo compile), else build from source. --from-source / --glint force a
+    // source build. See docs/RELEASING.md (Channel A / C).
+    apply_bins_mode(&mut build_args, from_source || prefs.glint).await;
+    if json_progress {
+        docker.build_json_progress(&context_dir, build_args).await?;
+    } else {
+        docker.build(&context_dir, build_args).await?;
+        println!("Image built successfully.");
+    }
+    Ok(())
+}
+
+/// Overlay explicitly-passed `n8 build` CLI flags onto remembered
+/// [`nemesis8::config::BuildPrefs`]. Flags are EPHEMERAL — callers must NOT save
+/// the result back. Clap defaults make an explicit `--lume` undetectable, so
+/// only `--no-lume` overrides lume; the five false-default layer flags flip
+/// their pref ON when passed; `--providers` replaces the list. Returns the
+/// sanitize result (true = an opencode/opencode2 conflict was resolved).
+fn merge_build_flags(
+    prefs: &mut nemesis8::config::BuildPrefs,
+    gpu: bool,
+    ffmpeg: bool,
+    native: bool,
+    rust: bool,
+    glint: bool,
+    no_lume: bool,
+    providers_flag: Option<&str>,
+) -> bool {
+    if gpu {
+        prefs.gpu = true;
+    }
+    if ffmpeg {
+        prefs.ffmpeg = true;
+    }
+    if native {
+        prefs.native = true;
+    }
+    if rust {
+        prefs.rust = true;
+    }
+    if glint {
+        prefs.glint = true;
+    }
+    if no_lume {
+        prefs.lume = false;
+    }
+    if let Some(list) = providers_flag {
+        prefs.providers = list
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+    }
+    prefs.sanitize()
+}
+
 async fn run_home(
     docker: DockerOps,
     config: Config,
@@ -3967,23 +4051,16 @@ async fn run_home(
             home.status().context("returning to the home screen")?;
             Ok(())
         }
-        Some(Outcome::Build) => {
-            // The TUI has exited, so the terminal is free for `n8 build`'s
-            // checkbox picker + build output. Re-invoke ourselves rather than
-            // duplicate the build flow.
+        Some(Outcome::Build(req)) => {
+            // The TUI has exited, so the terminal is free for the build. Run it
+            // IN-PROCESS from the build modal's confirmed prefs (no second
+            // picker, no `n8 build` child), then re-launch home (a detour,
+            // like LogPane/Troubleshoot).
+            if let Err(e) = execute_image_build(&docker, &config, &req, false, false, false).await {
+                eprintln!("[nemesis8] build failed: {e}; returning to home.");
+            }
             drop(docker);
             let exe = std::env::current_exe().context("locating n8 binary")?;
-            let status = std::process::Command::new(&exe)
-                .arg("build")
-                .status()
-                .context("running n8 build")?;
-            // A cancelled build (esc in the picker) is not a failure — and either
-            // way Build is a DETOUR, not an exit: return to the home screen
-            // instead of dropping the user to the shell. Re-launch a fresh control
-            // room (preserving the flags that shape it).
-            if !status.success() {
-                eprintln!("[nemesis8] build cancelled or failed ({status}); returning to home.");
-            }
             let mut home = std::process::Command::new(&exe);
             if danger {
                 home.arg("--danger");
@@ -5089,5 +5166,42 @@ mod hyperia_token_tests {
         assert_eq!(extract_hyp_agent_token("no token here"), None);
         // bare prefix with nothing after it must not count
         assert_eq!(extract_hyp_agent_token("hyp_agent_"), None);
+    }
+}
+
+#[cfg(test)]
+mod build_flag_merge_tests {
+    use super::merge_build_flags;
+    use nemesis8::config::BuildPrefs;
+
+    fn prefs() -> BuildPrefs {
+        BuildPrefs { lume: false, native: false, rust: true, gpu: false, ffmpeg: false, glint: false, providers: vec!["claude".into()] }
+    }
+
+    #[test]
+    fn merge_overrides_only_passed_flags() {
+        let mut p = prefs();
+        merge_build_flags(&mut p, false, false, false, false, false, false, None);
+        assert_eq!(p, prefs(), "no flags → remembered prefs untouched");
+        merge_build_flags(&mut p, true, false, false, false, true, false, None);
+        assert!(p.gpu && p.glint, "passed layer flags flip their pref ON");
+        assert!(p.rust && !p.lume && !p.ffmpeg && !p.native, "the rest keep their remembered value");
+    }
+
+    #[test]
+    fn merge_bare_lume_is_undetectable_and_no_lume_overrides() {
+        // `--lume` is clap-default-true: false + no_lume=false → no override.
+        let mut p = prefs();
+        merge_build_flags(&mut p, false, false, false, false, false, false, None);
+        assert!(!p.lume, "bare (default-true) --lume must NOT force lume on");
+        merge_build_flags(&mut p, false, false, false, false, false, true, None);
+        assert!(!p.lume, "--no-lume overrides the remembered lume off");
+    }
+
+    #[test]
+    fn merge_providers_replaces_and_sanitizes() {
+        let mut p = prefs();
+        merge_build_flags(&mut p, false, false, false, false, false, false, Some("claude, opencode2, opencode"));
+        assert_eq!(p.providers, vec!["claude".to_string(), "opencode".to_string()], "the list is replaced, then sanitize keeps opencode over opencode2 and sorts");
     }
 }
