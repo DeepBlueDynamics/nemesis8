@@ -11,7 +11,8 @@ use anyhow::Result;
 use crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{
@@ -451,9 +452,7 @@ impl Drop for ScreenGuard {
 /// Ubuntu-installer-style checkbox screen for a bare `n8 build` on a terminal:
 /// toggle the optional heavyweight layers + which agent CLIs to install with
 /// space, then ⏎ to start the build. Returns the chosen options, or `None` if
-/// the user cancels (esc/q → abort). `native`/`gpu`/`ffmpeg` are the initial
-/// layer states (defaults: native on, the rest off); `available_providers` are
-/// the installable agent CLIs, all checked on by default.
+/// the user cancels (esc/q → abort).
 pub fn pick_build_options(
     lume: bool,
     native: bool,
@@ -463,55 +462,444 @@ pub fn pick_build_options(
     glint: bool,
     available_providers: &[String],
 ) -> Result<Option<BuildOptions>> {
-    // (label, size hint, checked)
-    let mut checks: [(&str, &str, bool); 6] = [
-        ("LUME search", "+35 MB", lume),
-        (
-            "C/C++ build toolchain — gcc/make + headers (build C / node-gyp, link Rust)",
-            "+300 MB",
-            native,
-        ),
-        (
-            "Rust toolchain — rustup/cargo/rustc, system-wide (agents can cargo build; pairs with the C toolchain for linking)",
-            "+900 MB",
-            rust,
-        ),
-        (
-            "NVIDIA GPU support — CUDA runtime + cuDNN (then run with `n8 --gpu`)",
-            "+3.6 GB",
-            gpu,
-        ),
-        ("ffmpeg — static build", "+80 MB", ffmpeg),
-        ("glint — terminal dashboard app (run from New → Type: App)", "+15 MB", glint),
-    ];
-    // Agent CLIs: (name, checked) — all on by default.
-    let mut provs: Vec<(String, bool)> = available_providers
-        .iter()
-        .map(|p| (p.clone(), true))
-        .collect();
-    // Selectable rows: 0..3 layer checkboxes, 3..3+N provider checkboxes, then
-    // 3+N = the "Start build" button.
-    let start_row = checks.len() + provs.len();
-    let mut sel: usize = 0;
+    let initial = crate::config::BuildPrefs {
+        lume,
+        native,
+        rust,
+        gpu,
+        ffmpeg,
+        glint,
+        providers: available_providers.to_vec(),
+    };
+    let mut installable = crate::provider_registry::ProviderRegistry::installable_builtins();
+    for p in available_providers {
+        if !installable.iter().any(|(n, _)| n == p) {
+            installable.push((p.clone(), true));
+        }
+    }
+    installable.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(
+        pick_build_options_with_prefs(&initial, &installable, None)?.map(|req| BuildOptions {
+            lume: req.prefs.lume,
+            native: req.prefs.native,
+            rust: req.prefs.rust,
+            gpu: req.prefs.gpu,
+            ffmpeg: req.prefs.ffmpeg,
+            glint: req.prefs.glint,
+            providers: req.prefs.providers,
+        }),
+    )
+}
 
-    enable_raw_mode()?;
-    let _guard = ScreenGuard; // restores on any exit (panic / early error included)
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BuildPickerOutcome {
+    Continue,
+    Cancel,
+    Submit(crate::config::BuildRunRequest),
+}
 
-    let result: Result<Option<BuildOptions>> = (|| {
-        loop {
-            terminal.draw(|f| {
-                let area = f.area();
-                let chunks = Layout::vertical([
-                    Constraint::Length(2), // header
-                    Constraint::Min(1),    // checkbox list + button
-                    Constraint::Length(1), // footer
-                ])
-                .split(area.inner(Margin::new(2, 1)));
+struct BuildPickerState {
+    checks: [(&'static str, &'static str, bool); 6],
+    rebuilds: [(&'static str, bool); 2],
+    provs: Vec<(String, bool)>,
+    sel: usize,
+    scroll: usize,
+    status: Option<String>,
+    last_list_rect: Rect,
+    last_top_arrow_y: Option<u16>,
+    last_bot_arrow_y: Option<u16>,
+    last_page_step: usize,
+}
 
+impl BuildPickerState {
+    fn new(
+        initial: &crate::config::BuildPrefs,
+        installable_providers: &[(String, bool)],
+        initial_note: Option<&str>,
+    ) -> Self {
+        let checks = [
+            ("LUME search", "+35 MB", initial.lume),
+            (
+                "C/C++ build toolchain — gcc/make + headers (build C / node-gyp, link Rust)",
+                "+300 MB",
+                initial.native,
+            ),
+            (
+                "Rust toolchain — rustup/cargo/rustc, system-wide (agents can cargo build; pairs with the C toolchain for linking)",
+                "+900 MB",
+                initial.rust,
+            ),
+            (
+                "NVIDIA GPU support — CUDA runtime + cuDNN (then run with `n8 --gpu`)",
+                "+3.6 GB",
+                initial.gpu,
+            ),
+            ("ffmpeg — static build", "+80 MB", initial.ffmpeg),
+            (
+                "glint — terminal dashboard app (run from New → Type: App)",
+                "+15 MB",
+                initial.glint,
+            ),
+        ];
+        let rebuilds = [
+            ("Update provider CLIs (--pull + bust cache)", false),
+            ("Full rebuild (--no-cache --pull)", false),
+        ];
+        let mut provs: Vec<(String, bool)> = installable_providers
+            .iter()
+            .map(|(name, _default_build)| {
+                let checked = initial.providers.iter().any(|p| p == name);
+                (name.clone(), checked)
+            })
+            .collect();
+        let mut status = initial_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let has_oc1 = provs.iter().any(|(n, c)| n == "opencode" && *c);
+        let has_oc2 = provs.iter().any(|(n, c)| n == "opencode2" && *c);
+        if has_oc1 && has_oc2 {
+            if let Some(oc2) = provs.iter_mut().find(|(n, _)| n == "opencode2") {
+                oc2.1 = false;
+            }
+            if status.is_none() {
+                status = Some("unchecked opencode2 (conflicts with opencode)".to_string());
+            }
+        }
+        Self {
+            checks,
+            rebuilds,
+            provs,
+            sel: 0,
+            scroll: 0,
+            status,
+            last_list_rect: Rect::default(),
+            last_top_arrow_y: None,
+            last_bot_arrow_y: None,
+            last_page_step: 8,
+        }
+    }
+
+    fn start_row(&self) -> usize {
+        self.checks.len() + self.rebuilds.len() + self.provs.len()
+    }
+
+    fn build_request(&self) -> crate::config::BuildRunRequest {
+        let mut prefs = crate::config::BuildPrefs {
+            lume: self.checks[0].2,
+            native: self.checks[1].2,
+            rust: self.checks[2].2,
+            gpu: self.checks[3].2,
+            ffmpeg: self.checks[4].2,
+            glint: self.checks[5].2,
+            providers: self
+                .provs
+                .iter()
+                .filter(|(_, c)| *c)
+                .map(|(n, _)| n.clone())
+                .collect(),
+        };
+        prefs.sanitize();
+        crate::config::BuildRunRequest {
+            prefs,
+            update_providers: self.rebuilds[0].1,
+            no_cache: self.rebuilds[1].1,
+        }
+    }
+
+    fn toggle_at(&mut self, idx: usize) {
+        let n_layers = self.checks.len();
+        let n_rebuilds = self.rebuilds.len();
+        if idx < n_layers {
+            self.checks[idx].2 = !self.checks[idx].2;
+        } else if idx < n_layers + n_rebuilds {
+            let r = idx - n_layers;
+            self.rebuilds[r].1 = !self.rebuilds[r].1;
+        } else if idx < self.start_row() {
+            let j = idx - n_layers - n_rebuilds;
+            let new_val = !self.provs[j].1;
+            self.provs[j].1 = new_val;
+            if new_val {
+                let name = self.provs[j].0.clone();
+                if name == "opencode" {
+                    if let Some(oc2) = self.provs.iter_mut().find(|(n, _)| n == "opencode2") {
+                        if oc2.1 {
+                            oc2.1 = false;
+                            self.status =
+                                Some("unchecked opencode2 (conflicts with opencode)".to_string());
+                        }
+                    }
+                } else if name == "opencode2" {
+                    if let Some(oc1) = self.provs.iter_mut().find(|(n, _)| n == "opencode") {
+                        if oc1.1 {
+                            oc1.1 = false;
+                            self.status =
+                                Some("unchecked opencode (conflicts with opencode2)".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Build full document lines alongside:
+    /// - `line_to_sel`: `Some(sel_idx)` for each selectable row, `None` for spacers/headers
+    /// - `sel_to_line`: exact document line index for every `sel` in `0..=start_row()`
+    fn build_doc_lines(&self) -> (Vec<Line<'static>>, Vec<Option<usize>>, Vec<usize>) {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut line_to_sel: Vec<Option<usize>> = Vec::new();
+        let mut sel_to_line: Vec<usize> = Vec::with_capacity(self.start_row() + 1);
+
+        for (i, (label, size, checked)) in self.checks.iter().enumerate() {
+            let selected = self.sel == i;
+            let boxs = if *checked { "[x]" } else { "[ ]" };
+            let base = if selected {
+                Style::default().bg(Color::Indexed(238)).fg(Color::White)
+            } else if *checked {
+                Style::default().fg(Color::White)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            sel_to_line.push(lines.len());
+            line_to_sel.push(Some(i));
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {boxs}  "), base),
+                Span::styled((*label).to_string(), base),
+                Span::raw("  "),
+                Span::styled((*size).to_string(), Style::default().fg(Color::Indexed(244))),
+            ]));
+        }
+
+        lines.push(Line::from(""));
+        line_to_sel.push(None);
+        lines.push(Line::from(Span::styled(
+            "  Rebuild options (this build only):",
+            Style::default().fg(Color::Indexed(244)),
+        )));
+        line_to_sel.push(None);
+
+        let rebuild_base = self.checks.len();
+        for (r, (label, checked)) in self.rebuilds.iter().enumerate() {
+            let idx = rebuild_base + r;
+            let selected = self.sel == idx;
+            let boxs = if *checked { "[x]" } else { "[ ]" };
+            let base = if selected {
+                Style::default().bg(Color::Indexed(238)).fg(Color::White)
+            } else if *checked {
+                Style::default().fg(Color::White)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            sel_to_line.push(lines.len());
+            line_to_sel.push(Some(idx));
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {boxs}  "), base),
+                Span::styled((*label).to_string(), base),
+            ]));
+        }
+
+        lines.push(Line::from(""));
+        line_to_sel.push(None);
+        lines.push(Line::from(Span::styled(
+            "  Agent CLIs to install (uncheck to skip):",
+            Style::default().fg(Color::Indexed(244)),
+        )));
+        line_to_sel.push(None);
+
+        let prov_base = self.checks.len() + self.rebuilds.len();
+        for (j, (name, checked)) in self.provs.iter().enumerate() {
+            let idx = prov_base + j;
+            let selected = self.sel == idx;
+            let boxs = if *checked { "[x]" } else { "[ ]" };
+            let base = if selected {
+                Style::default().bg(Color::Indexed(238)).fg(Color::White)
+            } else if *checked {
+                Style::default().fg(Color::White)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            sel_to_line.push(lines.len());
+            line_to_sel.push(Some(idx));
+            let mut spans = vec![
+                Span::styled(format!(" {boxs}  "), base),
+                Span::styled(name.clone(), base),
+            ];
+            if name == "opencode2" {
+                spans.push(Span::styled(
+                    "  (opt-in 2.x; conflicts with opencode)",
+                    Style::default().fg(Color::Indexed(244)),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+
+        lines.push(Line::from(""));
+        line_to_sel.push(None);
+
+        let start_row = self.start_row();
+        let start_sel = self.sel == start_row;
+        let start_style = if start_sel {
+            Style::default()
+                .bg(Color::Green)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        };
+        sel_to_line.push(lines.len());
+        line_to_sel.push(Some(start_row));
+        lines.push(Line::from(Span::styled("  [ Start build ]  ", start_style)));
+
+        (lines, line_to_sel, sel_to_line)
+    }
+
+    fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> BuildPickerOutcome {
+        if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
+            return BuildPickerOutcome::Cancel;
+        }
+        let last = self.start_row();
+        match code {
+            KeyCode::Char('q') | KeyCode::Esc => BuildPickerOutcome::Cancel,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.sel = self.sel.saturating_sub(1);
+                BuildPickerOutcome::Continue
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.sel = (self.sel + 1).min(last);
+                BuildPickerOutcome::Continue
+            }
+            KeyCode::PageUp => {
+                let step = self.last_page_step.max(1);
+                self.sel = self.sel.saturating_sub(step);
+                BuildPickerOutcome::Continue
+            }
+            KeyCode::PageDown => {
+                let step = self.last_page_step.max(1);
+                self.sel = (self.sel + step).min(last);
+                BuildPickerOutcome::Continue
+            }
+            KeyCode::Home => {
+                self.sel = 0;
+                BuildPickerOutcome::Continue
+            }
+            KeyCode::End => {
+                self.sel = last;
+                BuildPickerOutcome::Continue
+            }
+            KeyCode::Char(' ') => {
+                if self.sel == last {
+                    BuildPickerOutcome::Submit(self.build_request())
+                } else {
+                    self.toggle_at(self.sel);
+                    BuildPickerOutcome::Continue
+                }
+            }
+            KeyCode::Enter => BuildPickerOutcome::Submit(self.build_request()),
+            _ => BuildPickerOutcome::Continue,
+        }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> BuildPickerOutcome {
+        let last = self.start_row();
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.sel = self.sel.saturating_sub(1);
+                BuildPickerOutcome::Continue
+            }
+            MouseEventKind::ScrollDown => {
+                self.sel = (self.sel + 1).min(last);
+                BuildPickerOutcome::Continue
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let rect = self.last_list_rect;
+                let within_x = mouse.column >= rect.x
+                    && mouse.column < rect.x.saturating_add(rect.width);
+                if within_x && self.last_top_arrow_y == Some(mouse.row) {
+                    self.sel = self.sel.saturating_sub(1);
+                    return BuildPickerOutcome::Continue;
+                }
+                if within_x && self.last_bot_arrow_y == Some(mouse.row) {
+                    self.sel = (self.sel + 1).min(last);
+                    return BuildPickerOutcome::Continue;
+                }
+                if within_x
+                    && mouse.row >= rect.y
+                    && mouse.row < rect.y.saturating_add(rect.height)
+                {
+                    let (_, line_to_sel, _) = self.build_doc_lines();
+                    let doc_idx = self.scroll + (mouse.row - rect.y) as usize;
+                    if let Some(Some(sel_idx)) = line_to_sel.get(doc_idx).copied() {
+                        self.sel = sel_idx;
+                        if sel_idx == last {
+                            return BuildPickerOutcome::Submit(self.build_request());
+                        }
+                        self.toggle_at(sel_idx);
+                    }
+                }
+                BuildPickerOutcome::Continue
+            }
+            _ => BuildPickerOutcome::Continue,
+        }
+    }
+
+    fn render(&mut self, f: &mut ratatui::Frame) {
+        let area = f.area();
+        if area.width == 0 || area.height == 0 {
+            self.last_list_rect = Rect::default();
+            self.last_top_arrow_y = None;
+            self.last_bot_arrow_y = None;
+            return;
+        }
+
+        let last = self.start_row();
+        if self.sel > last {
+            self.sel = last;
+        }
+
+        let h_margin = if area.width > 6 { 2 } else { 0 };
+        let v_margin = if area.height >= 10 { 1 } else { 0 };
+        let inner = area.inner(Margin::new(h_margin, v_margin));
+        if inner.width == 0 || inner.height == 0 {
+            self.last_list_rect = Rect::default();
+            self.last_top_arrow_y = None;
+            self.last_bot_arrow_y = None;
+            return;
+        }
+
+        let (header_area, body_area, footer_area) = if inner.height >= 7 {
+            let chunks = Layout::vertical([
+                Constraint::Length(2),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+            (Some(chunks[0]), chunks[1], Some(chunks[2]))
+        } else if inner.height >= 4 {
+            let chunks = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+            (Some(chunks[0]), chunks[1], Some(chunks[2]))
+        } else {
+            (None, inner, None)
+        };
+
+        if let Some(hdr) = header_area {
+            if hdr.height >= 2 {
+                let sub = match self.status.as_deref().filter(|s| !s.is_empty()) {
+                    Some(note) => Line::from(Span::styled(
+                        note.to_string(),
+                        Style::default().fg(Color::Yellow),
+                    )),
+                    None => Line::from(Span::styled(
+                        "On top of the pulled base image. Toggle what to bake in.",
+                        Style::default().fg(Color::Indexed(244)),
+                    )),
+                };
                 f.render_widget(
                     Paragraph::new(vec![
                         Line::from(Span::styled(
@@ -520,146 +908,243 @@ pub fn pick_build_options(
                                 .fg(Color::White)
                                 .add_modifier(Modifier::BOLD),
                         )),
-                        Line::from(Span::styled(
-                            "On top of the pulled base image. Toggle what to bake in.",
-                            Style::default().fg(Color::Indexed(244)),
-                        )),
+                        sub,
                     ]),
-                    chunks[0],
+                    hdr,
                 );
-
-                let mut lines: Vec<Line> = Vec::new();
-                for (i, (label, size, checked)) in checks.iter().enumerate() {
-                    let selected = sel == i;
-                    let boxs = if *checked { "[x]" } else { "[ ]" };
-                    let base = if selected {
-                        Style::default().bg(Color::Indexed(238)).fg(Color::White)
-                    } else if *checked {
-                        Style::default().fg(Color::White)
-                    } else {
-                        Style::default().fg(Color::Gray)
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled(format!(" {boxs}  "), base),
-                        Span::styled((*label).to_string(), base),
-                        Span::raw("  "),
-                        Span::styled((*size).to_string(), Style::default().fg(Color::Indexed(244))),
-                    ]));
-                }
-                lines.push(Line::from(""));
-                // Agent CLIs group (which coding agents to bake into the image).
-                lines.push(Line::from(Span::styled(
-                    "  Agent CLIs to install (uncheck to skip):",
-                    Style::default().fg(Color::Indexed(244)),
-                )));
-                for (j, (name, checked)) in provs.iter().enumerate() {
-                    let selected = sel == checks.len() + j;
-                    let boxs = if *checked { "[x]" } else { "[ ]" };
-                    let base = if selected {
-                        Style::default().bg(Color::Indexed(238)).fg(Color::White)
-                    } else if *checked {
-                        Style::default().fg(Color::White)
-                    } else {
-                        Style::default().fg(Color::Gray)
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled(format!(" {boxs}  "), base),
-                        Span::styled(name.clone(), base),
-                    ]));
-                }
-                lines.push(Line::from(""));
-                let start_sel = sel == start_row;
-                let start_style = if start_sel {
-                    Style::default()
-                        .bg(Color::Green)
-                        .fg(Color::Black)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD)
+            } else {
+                let single = match self.status.as_deref().filter(|s| !s.is_empty()) {
+                    Some(note) => Line::from(Span::styled(
+                        note.to_string(),
+                        Style::default().fg(Color::Yellow),
+                    )),
+                    None => Line::from(Span::styled(
+                        "n8 build — select image layers",
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    )),
                 };
-                lines.push(Line::from(Span::styled("  [ Start build ]  ", start_style)));
-                f.render_widget(Paragraph::new(lines), chunks[1]);
+                f.render_widget(Paragraph::new(single), hdr);
+            }
+        }
 
+        let (lines, _line_to_sel, sel_to_line) = self.build_doc_lines();
+        let total_lines = lines.len();
+        let target_line = sel_to_line.get(self.sel).copied().unwrap_or(0);
+        let avail = body_area.height as usize;
+
+        let (scroll, top_bar, bot_bar, list_h, more_above, more_below) =
+            compute_build_viewport(self.scroll, target_line, total_lines, avail);
+        self.scroll = scroll;
+        self.last_page_step = list_h.max(1);
+
+        let top_offset = u16::from(top_bar);
+        self.last_top_arrow_y = top_bar.then_some(body_area.y);
+        self.last_bot_arrow_y =
+            bot_bar.then_some(body_area.y.saturating_add(top_offset).saturating_add(list_h as u16));
+
+        let list_rect = Rect {
+            x: body_area.x,
+            y: body_area.y.saturating_add(top_offset),
+            width: body_area.width,
+            height: list_h as u16,
+        };
+        self.last_list_rect = list_rect;
+
+        if top_bar {
+            let r = Rect {
+                x: body_area.x,
+                y: body_area.y,
+                width: body_area.width,
+                height: 1,
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "  ▲ more above",
+                    Style::default().fg(Color::Yellow),
+                ))),
+                r,
+            );
+        }
+
+        if list_h > 0 && scroll < total_lines {
+            let end = (scroll + list_h).min(total_lines);
+            let visible_lines: Vec<Line<'static>> = lines[scroll..end].to_vec();
+            f.render_widget(Paragraph::new(visible_lines), list_rect);
+        }
+
+        if bot_bar {
+            if let Some(by) = self.last_bot_arrow_y {
+                let r = Rect {
+                    x: body_area.x,
+                    y: by,
+                    width: body_area.width,
+                    height: 1,
+                };
                 f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled("↑↓", Style::default().fg(Color::Yellow)),
-                        Span::raw(" move   "),
-                        Span::styled("space", Style::default().fg(Color::Yellow)),
-                        Span::raw(" toggle   "),
-                        Span::styled("⏎", Style::default().fg(Color::Yellow)),
-                        Span::raw(" start build   "),
-                        Span::styled("esc", Style::default().fg(Color::Yellow)),
-                        Span::raw(" cancel"),
-                    ]))
-                    .style(Style::default().fg(Color::Gray)),
-                    chunks[2],
+                    Paragraph::new(Line::from(Span::styled(
+                        "  ▼ more below",
+                        Style::default().fg(Color::Yellow),
+                    ))),
+                    r,
                 );
-            })?;
+            }
+        } else if avail < 3 && (more_above || more_below) && body_area.width >= 4 {
+            // Ultra-tiny 1–2 row terminal: keep full height for the selected item
+            // and pin a compact arrow badge on the right edge.
+            let badge = match (more_above, more_below) {
+                (true, true) => "▲▼",
+                (true, false) => " ▲",
+                (false, true) => " ▼",
+                (false, false) => "",
+            };
+            let bw = badge.chars().count() as u16;
+            let br = Rect {
+                x: body_area.x + body_area.width.saturating_sub(bw),
+                y: body_area.y,
+                width: bw.min(body_area.width),
+                height: 1,
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    badge,
+                    Style::default().fg(Color::Yellow),
+                ))),
+                br,
+            );
+        }
 
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
-                    KeyCode::Up | KeyCode::Char('k') => sel = sel.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => sel = (sel + 1).min(start_row),
-                    KeyCode::Char(' ') => {
-                        // Toggle the current entry, remembering whether it WAS checked.
-                        let was_checked = if sel < checks.len() {
-                            let prev = checks[sel].2;
-                            checks[sel].2 = !prev;
-                            prev
-                        } else if sel < start_row {
-                            let j = sel - checks.len();
-                            let prev = provs[j].1;
-                            provs[j].1 = !prev;
-                            prev
-                        } else {
-                            false
-                        };
-                        // On an UNCHECK, jump to the next still-checked entry so you
-                        // can clear a run of them with repeated space presses.
-                        if was_checked {
-                            let is_checked = |i: usize| {
-                                if i < checks.len() {
-                                    checks[i].2
-                                } else if i < start_row {
-                                    provs[i - checks.len()].1
-                                } else {
-                                    false
-                                }
-                            };
-                            if let Some(next) = ((sel + 1)..start_row).find(|&i| is_checked(i)) {
-                                sel = next;
-                            }
-                        }
+        if let Some(ftr) = footer_area {
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("↑↓", Style::default().fg(Color::Yellow)),
+                    Span::raw(" move   "),
+                    Span::styled("space", Style::default().fg(Color::Yellow)),
+                    Span::raw(" toggle   "),
+                    Span::styled("pgup/pgdn", Style::default().fg(Color::Yellow)),
+                    Span::raw(" page   "),
+                    Span::styled("⏎", Style::default().fg(Color::Yellow)),
+                    Span::raw(" start build   "),
+                    Span::styled("esc", Style::default().fg(Color::Yellow)),
+                    Span::raw(" cancel"),
+                ]))
+                .style(Style::default().fg(Color::Gray)),
+                ftr,
+            );
+        }
+    }
+}
+
+/// Compute `(scroll, top_bar, bot_bar, list_h, more_above, more_below)` so that
+/// `target` is ALWAYS inside `[scroll, scroll + list_h)` with zero u16/usize
+/// underflow at any viewport height (`0..usize::MAX`).
+fn compute_build_viewport(
+    mut scroll: usize,
+    target: usize,
+    total_lines: usize,
+    avail: usize,
+) -> (usize, bool, bool, usize, bool, bool) {
+    if avail == 0 || total_lines == 0 {
+        return (0, false, false, 0, false, false);
+    }
+    let target = target.min(total_lines - 1);
+    if total_lines <= avail {
+        return (0, false, false, total_lines, false, false);
+    }
+    if avail < 3 {
+        let list_h = avail;
+        if target < scroll {
+            scroll = target;
+        } else if target >= scroll + list_h {
+            scroll = target + 1 - list_h;
+        }
+        scroll = scroll.min(total_lines - list_h);
+        return (
+            scroll,
+            false,
+            false,
+            list_h,
+            scroll > 0,
+            scroll + list_h < total_lines,
+        );
+    }
+
+    // avail >= 3 and total_lines > avail: dedicate 1 row to `▲ more above` when
+    // scroll > 0 and 1 row to `▼ more below` when items remain below.
+    let resolve_bars = |mut s: usize| -> (usize, bool, bool, usize) {
+        if s == 0 {
+            (0, false, true, avail - 1)
+        } else if s + (avail - 1) >= total_lines {
+            s = total_lines - (avail - 1);
+            (s, true, false, avail - 1)
+        } else {
+            (s, true, true, avail - 2)
+        }
+    };
+
+    if target < scroll {
+        scroll = target;
+    }
+    let (mut s, mut top, mut bot, mut h) = resolve_bars(scroll);
+    if target >= s + h {
+        let h_mid = avail - 2; // >= 1 since avail >= 3
+        let needed = (target + 1).saturating_sub(h_mid);
+        (s, top, bot, h) = resolve_bars(needed);
+    }
+    debug_assert!(target >= s && target < s + h);
+    (s, top, bot, h, top, bot)
+}
+
+/// Interactive `n8 build` layer + provider checkbox picker backed by persisted
+/// [`crate::config::BuildPrefs`], ephemeral rebuild cache toggles, viewport
+/// scrolling (`▲`/`▼`), and mouse wheel + click support.
+pub fn pick_build_options_with_prefs(
+    initial: &crate::config::BuildPrefs,
+    installable_providers: &[(String, bool)],
+    initial_note: Option<&str>,
+) -> Result<Option<crate::config::BuildRunRequest>> {
+    let mut state = BuildPickerState::new(initial, installable_providers, initial_note);
+
+    enable_raw_mode()?;
+    let _guard = ScreenGuard;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let result: Result<Option<crate::config::BuildRunRequest>> = (|| {
+        loop {
+            terminal.draw(|f| state.render(f))?;
+
+            match event::read()? {
+                Event::Key(key) => {
+                    if key.kind != KeyEventKind::Press {
+                        continue;
                     }
-                    KeyCode::Enter => {
-                        return Ok(Some(BuildOptions {
-                            lume: checks[0].2,
-                            native: checks[1].2,
-                            rust: checks[2].2,
-                            gpu: checks[3].2,
-                            ffmpeg: checks[4].2,
-                            glint: checks[5].2,
-                            providers: provs
-                                .iter()
-                                .filter(|(_, c)| *c)
-                                .map(|(n, _)| n.clone())
-                                .collect(),
-                        }));
+                    match state.handle_key(key.code, key.modifiers) {
+                        BuildPickerOutcome::Continue => {}
+                        BuildPickerOutcome::Cancel => return Ok(None),
+                        BuildPickerOutcome::Submit(req) => return Ok(Some(req)),
                     }
-                    _ => {}
                 }
+                Event::Mouse(mouse) => match state.handle_mouse(mouse) {
+                    BuildPickerOutcome::Continue => {}
+                    BuildPickerOutcome::Cancel => return Ok(None),
+                    BuildPickerOutcome::Submit(req) => return Ok(Some(req)),
+                },
+                _ => {}
             }
         }
     })();
 
     disable_raw_mode().ok();
-    execute!(terminal.backend_mut(), LeaveAlternateScreen).ok();
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )
+    .ok();
     terminal.show_cursor().ok();
     result
 }
@@ -1064,5 +1549,299 @@ fn format_size(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / KB as f64)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod build_picker_tests {
+    use super::*;
+    use crate::config::BuildPrefs;
+    use crate::provider_registry::ProviderRegistry;
+    use ratatui::backend::TestBackend;
+
+    fn render_buffer(state: &mut BuildPickerState, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(w, h);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| state.render(f)).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            let mut row = String::new();
+            for x in 0..buf.area.width {
+                row.push_str(buf[(x, y)].symbol());
+            }
+            out.push_str(row.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+
+    fn find_row_containing(buf: &ratatui::buffer::Buffer, needle: &str) -> Option<u16> {
+        for y in 0..buf.area.height {
+            let mut row = String::new();
+            for x in 0..buf.area.width {
+                row.push_str(buf[(x, y)].symbol());
+            }
+            if row.contains(needle) {
+                return Some(y);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn short_18_row_terminal_scrolls_through_all_providers_to_start_build() {
+        let initial = BuildPrefs::default_first_run();
+        let installable = ProviderRegistry::installable_builtins();
+        let mut state = BuildPickerState::new(&initial, &installable, Some("seeded from workspace"));
+
+        // Initial render at 80x18 (Wittering Mosquito repro): shows initial note + ▼ indicator.
+        let buf0 = render_buffer(&mut state, 80, 18);
+        let txt0 = buffer_text(&buf0);
+        assert!(txt0.contains("seeded from workspace"), "initial note shown:\n{txt0}");
+        assert!(txt0.contains("▼ more below"), "overflow below shown:\n{txt0}");
+        assert!(
+            !txt0.contains("[ Start build ]"),
+            "Start build starts below fold on 18-row terminal:\n{txt0}"
+        );
+
+        // Walk Down step-by-step all the way to [ Start build ], verifying that every
+        // target item scrolls into the visible viewport when selected.
+        let mut saw_hax = false;
+        let mut saw_opencode = false;
+        let mut saw_opencode2_hint = false;
+        let mut saw_sakana = false;
+
+        let last = state.start_row();
+        for expected_sel in 0..=last {
+            assert_eq!(state.sel, expected_sel);
+            let buf = render_buffer(&mut state, 80, 18);
+            let txt = buffer_text(&buf);
+
+            if expected_sel >= 8 && expected_sel < last {
+                let prov_name = &state.provs[expected_sel - 8].0;
+                assert!(
+                    txt.contains(prov_name),
+                    "selected provider `{prov_name}` (sel={expected_sel}) must be visible:\n{txt}"
+                );
+                if prov_name == "hax" {
+                    saw_hax = true;
+                }
+                if prov_name == "opencode" {
+                    saw_opencode = true;
+                }
+                if prov_name == "opencode2" {
+                    assert!(
+                        txt.contains("(opt-in 2.x; conflicts with opencode)"),
+                        "opencode2 hint visible:\n{txt}"
+                    );
+                    saw_opencode2_hint = true;
+                }
+                if prov_name == "sakana" {
+                    saw_sakana = true;
+                }
+            } else if expected_sel == last {
+                assert!(
+                    txt.contains("[ Start build ]"),
+                    "Start build button visible when selected:\n{txt}"
+                );
+                assert!(
+                    txt.contains("▲ more above"),
+                    "more-above arrow shown at bottom of list:\n{txt}"
+                );
+                assert!(
+                    !txt.contains("▼ more below"),
+                    "more-below arrow hidden at bottom of list:\n{txt}"
+                );
+            }
+
+            if expected_sel < last {
+                assert_eq!(
+                    state.handle_key(KeyCode::Down, KeyModifiers::NONE),
+                    BuildPickerOutcome::Continue
+                );
+            }
+        }
+
+        assert!(saw_hax && saw_opencode && saw_opencode2_hint && saw_sakana);
+
+        // Space or Enter on [ Start build ] submits.
+        match state.handle_key(KeyCode::Char(' '), KeyModifiers::NONE) {
+            BuildPickerOutcome::Submit(req) => {
+                assert_eq!(req.prefs, BuildPrefs::default_first_run());
+                assert!(!req.update_providers);
+                assert!(!req.no_cache);
+            }
+            other => panic!("expected Submit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ultra_short_8_row_and_tiny_terminals_never_panic_and_keep_selection_visible() {
+        let initial = BuildPrefs::default_first_run();
+        let installable = ProviderRegistry::installable_builtins();
+
+        // Test 80x8 across every selectable index.
+        let mut state = BuildPickerState::new(&initial, &installable, None);
+        let last = state.start_row();
+        for i in 0..=last {
+            state.sel = i;
+            let buf = render_buffer(&mut state, 80, 8);
+            let txt = buffer_text(&buf);
+            if i == last {
+                assert!(txt.contains("[ Start build ]"), "80x8 start visible:\n{txt}");
+            } else if i >= 8 {
+                let prov = &state.provs[i - 8].0;
+                assert!(txt.contains(prov), "80x8 provider `{prov}` visible:\n{txt}");
+            }
+        }
+
+        // Degenerate heights down to 80x5, 80x4, 80x2, 80x1, and 0x0 must never underflow or panic.
+        for &(w, h) in &[(80, 5), (80, 4), (80, 2), (80, 1), (10, 3), (0, 0)] {
+            let mut tiny = BuildPickerState::new(&initial, &installable, Some("note"));
+            for i in [0, 5, 7, 12, last] {
+                tiny.sel = i;
+                let _ = render_buffer(&mut tiny, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn mouse_click_on_scrolled_list_toggles_exact_visible_row_and_submits_start() {
+        let initial = BuildPrefs::default_first_run();
+        let installable = ProviderRegistry::installable_builtins();
+        let mut state = BuildPickerState::new(&initial, &installable, None);
+
+        let _ = render_buffer(&mut state, 80, 18);
+
+        // Scroll down with mouse wheel until `opencode2` is visible on screen (scroll > 0).
+        let oc2_sel = 8 + state
+            .provs
+            .iter()
+            .position(|(n, _)| n == "opencode2")
+            .expect("opencode2 present");
+        while state.sel < oc2_sel {
+            let ev = MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 8,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert_eq!(state.handle_mouse(ev), BuildPickerOutcome::Continue);
+        }
+        let buf = render_buffer(&mut state, 80, 18);
+        assert!(state.scroll > 0, "list must be scrolled");
+        let oc2_row = find_row_containing(&buf, "opencode2").expect("opencode2 row visible");
+
+        // Click on a section header / blank row if visible, and outside list_rect (row 0): must not misfire.
+        let before_provs = state.provs.clone();
+        let outside_click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(state.handle_mouse(outside_click), BuildPickerOutcome::Continue);
+        assert_eq!(state.provs, before_provs);
+
+        if let Some(hdr_row) = find_row_containing(&buf, "Agent CLIs to install") {
+            let hdr_click = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 10,
+                row: hdr_row,
+                modifiers: KeyModifiers::NONE,
+            };
+            assert_eq!(state.handle_mouse(hdr_click), BuildPickerOutcome::Continue);
+            assert_eq!(state.provs, before_provs, "clicking header must not toggle anything");
+        }
+
+        // Click directly on the rendered `opencode2` screen row — must toggle `opencode2` ON
+        // (and auto-uncheck `opencode`), never off-by-scroll.
+        let click_oc2 = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: oc2_row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(state.handle_mouse(click_oc2), BuildPickerOutcome::Continue);
+        assert!(
+            state.provs.iter().find(|(n, _)| n == "opencode2").unwrap().1,
+            "clicked opencode2 must now be checked"
+        );
+        assert!(
+            !state.provs.iter().find(|(n, _)| n == "opencode").unwrap().1,
+            "opencode must auto-uncheck when opencode2 is checked"
+        );
+
+        // Jump to End, render, and click `[ Start build ]` to submit.
+        state.handle_key(KeyCode::End, KeyModifiers::NONE);
+        let buf_end = render_buffer(&mut state, 80, 18);
+        let start_y = find_row_containing(&buf_end, "[ Start build ]").expect("Start build visible");
+        let click_start = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: start_y,
+            modifiers: KeyModifiers::NONE,
+        };
+        match state.handle_mouse(click_start) {
+            BuildPickerOutcome::Submit(req) => {
+                assert!(req.prefs.providers.contains(&"opencode2".to_string()));
+                assert!(!req.prefs.providers.contains(&"opencode".to_string()));
+            }
+            other => panic!("expected Submit from clicking Start build, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn opencode_and_opencode2_mutual_exclusion_and_ephemeral_rebuild_flags() {
+        let initial = BuildPrefs::default_first_run();
+        let installable = ProviderRegistry::installable_builtins();
+        let mut state = BuildPickerState::new(&initial, &installable, None);
+
+        let oc1_idx = 8 + state.provs.iter().position(|(n, _)| n == "opencode").unwrap();
+        let oc2_idx = 8 + state.provs.iter().position(|(n, _)| n == "opencode2").unwrap();
+
+        // Initially opencode is checked, opencode2 is unchecked.
+        assert!(state.provs[oc1_idx - 8].1);
+        assert!(!state.provs[oc2_idx - 8].1);
+
+        // Toggle opencode2 ON -> opencode auto-unchecks + status note set.
+        state.sel = oc2_idx;
+        state.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(state.provs[oc2_idx - 8].1);
+        assert!(!state.provs[oc1_idx - 8].1);
+        assert_eq!(
+            state.status.as_deref(),
+            Some("unchecked opencode (conflicts with opencode2)")
+        );
+
+        // Toggle opencode ON -> opencode2 auto-unchecks + status note flips.
+        state.sel = oc1_idx;
+        state.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(state.provs[oc1_idx - 8].1);
+        assert!(!state.provs[oc2_idx - 8].1);
+        assert_eq!(
+            state.status.as_deref(),
+            Some("unchecked opencode2 (conflicts with opencode)")
+        );
+
+        // Toggle both ephemeral rebuild flags ON (indices 6 and 7).
+        state.sel = 6;
+        state.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        state.sel = 7;
+        state.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+
+        match state.handle_key(KeyCode::Enter, KeyModifiers::NONE) {
+            BuildPickerOutcome::Submit(req) => {
+                assert!(req.update_providers);
+                assert!(req.no_cache);
+                assert!(req.prefs.providers.contains(&"opencode".to_string()));
+                assert!(!req.prefs.providers.contains(&"opencode2".to_string()));
+            }
+            other => panic!("expected Submit, got {other:?}"),
+        }
     }
 }

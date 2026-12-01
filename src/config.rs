@@ -128,6 +128,11 @@ pub struct Config {
     #[serde(default)]
     pub glint: bool,
 
+    /// Bake LUME search (code search + TI telemetry) into the image (default:
+    /// true). Turn off with `lume = false` or `n8 build --no-lume`.
+    #[serde(default = "default_true")]
+    pub lume: bool,
+
     /// Codex CLI version: pinned (e.g. "0.115.0") or "latest"
     #[serde(default)]
     pub codex_cli_version: Option<String>,
@@ -417,10 +422,73 @@ fn default_mount_mode() -> String {
     "root".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_providers() -> Vec<String> {
     // Every builtin provider TOML — adding a provider file adds it to the
     // default image build with no code change.
     crate::provider_registry::ProviderRegistry::builtin_names()
+}
+
+/// Persisted image-build layer & provider preferences stored globally in
+/// `~/.nemesis8/config.toml`. Rebuild cache flags stay ephemeral on
+/// [`BuildRunRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildPrefs {
+    pub lume: bool,
+    pub native: bool,
+    pub rust: bool,
+    pub gpu: bool,
+    pub ffmpeg: bool,
+    pub glint: bool,
+    pub providers: Vec<String>,
+}
+
+impl BuildPrefs {
+    /// First-run defaults before any global build preferences have been saved.
+    pub fn default_first_run() -> Self {
+        Self {
+            lume: true,
+            native: true,
+            rust: false,
+            gpu: false,
+            ffmpeg: false,
+            glint: false,
+            providers: crate::provider_registry::ProviderRegistry::builtin_names(),
+        }
+    }
+
+    /// Sort + deduplicate `providers`, and resolve mutual exclusion between
+    /// `opencode` (1.x) and `opencode2` (2.x) by keeping `opencode`. Returns
+    /// `true` if `opencode2` was removed due to conflict.
+    pub fn sanitize(&mut self) -> bool {
+        self.providers.sort();
+        self.providers.dedup();
+        let has_oc1 = self.providers.iter().any(|p| p == "opencode");
+        let has_oc2 = self.providers.iter().any(|p| p == "opencode2");
+        if has_oc1 && has_oc2 {
+            self.providers.retain(|p| p != "opencode2");
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildPrefsLoadInfo {
+    pub from_global: bool,
+    pub seeded_from_workspace: bool,
+    pub sanitized_opencode_conflict: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildRunRequest {
+    pub prefs: BuildPrefs,
+    pub update_providers: bool,
+    pub no_cache: bool,
 }
 
 impl Default for Config {
@@ -451,6 +519,7 @@ impl Default for Config {
             control_plane: None,
             charon: None,
             glint: false,
+            lume: true,
         }
     }
 }
@@ -670,6 +739,10 @@ impl Config {
         args.insert(
             "INCLUDE_GLINT".to_string(),
             if self.glint { "true" } else { "false" }.to_string(),
+        );
+        args.insert(
+            "INCLUDE_LUME".to_string(),
+            if self.lume { "true" } else { "false" }.to_string(),
         );
         args
     }
@@ -1000,6 +1073,185 @@ hyperia = true
         }
         std::fs::write(&path, doc.to_string())
             .with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Load global image-build preferences (`~/.nemesis8/config.toml`, falling
+    /// back to `~/.nemesis8.toml` when the new file doesn't exist yet), with a
+    /// one-time migration seed from `<workspace>/.nemesis8.toml` if the global
+    /// file has no build keys yet.
+    pub fn load_build_prefs(workspace: Option<&Path>) -> (BuildPrefs, BuildPrefsLoadInfo) {
+        let global = crate::paths::global_config_path();
+        let legacy = crate::paths::legacy_global_config_path();
+        let effective_global = if global.is_file() {
+            global
+        } else if legacy.is_file() {
+            legacy
+        } else {
+            global
+        };
+        let local = workspace
+            .map(|w| w.join(".nemesis8.toml"))
+            .filter(|lp| lp != &effective_global);
+        Self::load_build_prefs_from(&effective_global, local.as_deref())
+    }
+
+    /// Testable core of [`Self::load_build_prefs`] against explicit paths.
+    pub fn load_build_prefs_from(
+        global_path: &Path,
+        local_path: Option<&Path>,
+    ) -> (BuildPrefs, BuildPrefsLoadInfo) {
+        use toml::value::{Table, Value};
+
+        const BUILD_KEYS: &[&str] = &[
+            "lume",
+            "native",
+            "rust",
+            "gpu",
+            "ffmpeg",
+            "glint",
+            "providers",
+        ];
+
+        fn read_table(p: &Path) -> Option<Table> {
+            std::fs::read_to_string(p)
+                .ok()
+                .and_then(|s| toml::from_str::<Value>(&s).ok())
+                .and_then(|v| match v {
+                    Value::Table(t) => Some(t),
+                    _ => None,
+                })
+        }
+
+        fn has_any_build_key(t: &Table) -> bool {
+            BUILD_KEYS.iter().any(|k| t.contains_key(*k))
+        }
+
+        fn overlay_build_keys(prefs: &mut BuildPrefs, t: &Table) {
+            if let Some(v) = t.get("lume").and_then(Value::as_bool) {
+                prefs.lume = v;
+            }
+            if let Some(v) = t.get("native").and_then(Value::as_bool) {
+                prefs.native = v;
+            }
+            if let Some(v) = t.get("rust").and_then(Value::as_bool) {
+                prefs.rust = v;
+            }
+            if let Some(v) = t.get("gpu").and_then(Value::as_bool) {
+                prefs.gpu = v;
+            }
+            if let Some(v) = t.get("ffmpeg").and_then(Value::as_bool) {
+                prefs.ffmpeg = v;
+            }
+            if let Some(v) = t.get("glint").and_then(Value::as_bool) {
+                prefs.glint = v;
+            }
+            if let Some(arr) = t.get("providers").and_then(Value::as_array) {
+                prefs.providers = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+            }
+        }
+
+        let global_tbl = read_table(global_path);
+        if let Some(gt) = global_tbl.as_ref().filter(|t| has_any_build_key(t)) {
+            let mut prefs = BuildPrefs::default_first_run();
+            overlay_build_keys(&mut prefs, gt);
+            let sanitized_opencode_conflict = prefs.sanitize();
+            return (
+                prefs,
+                BuildPrefsLoadInfo {
+                    from_global: true,
+                    seeded_from_workspace: false,
+                    sanitized_opencode_conflict,
+                },
+            );
+        }
+
+        let baseline = BuildPrefs::default_first_run();
+        let mut prefs = baseline.clone();
+        let mut seeded_from_workspace = false;
+
+        if let Some(lt) = local_path.and_then(read_table).filter(|t| has_any_build_key(t)) {
+            overlay_build_keys(&mut prefs, &lt);
+            let raw_differs = prefs != baseline;
+            let sanitized_opencode_conflict = prefs.sanitize();
+            if raw_differs || prefs != baseline {
+                seeded_from_workspace = true;
+            }
+            return (
+                prefs,
+                BuildPrefsLoadInfo {
+                    from_global: false,
+                    seeded_from_workspace,
+                    sanitized_opencode_conflict,
+                },
+            );
+        }
+
+        let sanitized_opencode_conflict = prefs.sanitize();
+        (
+            prefs,
+            BuildPrefsLoadInfo {
+                from_global: false,
+                seeded_from_workspace,
+                sanitized_opencode_conflict,
+            },
+        )
+    }
+
+    /// Persist image-build preferences into `~/.nemesis8/config.toml` (copying
+    /// `~/.nemesis8.toml` forward first if the new file doesn't exist yet).
+    pub fn save_build_prefs(prefs: &BuildPrefs) -> Result<()> {
+        let global = crate::paths::global_config_path();
+        let legacy = crate::paths::legacy_global_config_path();
+        if !global.is_file() && legacy.is_file() {
+            if let Some(parent) = global.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&legacy, &global);
+        }
+        Self::save_build_prefs_to(&global, prefs)
+    }
+
+    /// Persist [`BuildPrefs`] into `global_path` via `toml_edit`, preserving all
+    /// comments, `[env]`, `[[mounts]]`, `[[remotes]]`, and unrelated keys.
+    pub fn save_build_prefs_to(global_path: &Path, prefs: &BuildPrefs) -> Result<()> {
+        let mut clean = prefs.clone();
+        clean.sanitize();
+
+        let mut doc = if global_path.is_file() {
+            let content = std::fs::read_to_string(global_path)
+                .with_context(|| format!("reading {}", global_path.display()))?;
+            content
+                .parse::<toml_edit::DocumentMut>()
+                .with_context(|| format!("parsing {}", global_path.display()))?
+        } else {
+            toml_edit::DocumentMut::new()
+        };
+
+        let mut arr = toml_edit::Array::new();
+        for p in &clean.providers {
+            arr.push(p.as_str());
+        }
+
+        doc["lume"] = toml_edit::value(clean.lume);
+        doc["native"] = toml_edit::value(clean.native);
+        doc["rust"] = toml_edit::value(clean.rust);
+        doc["gpu"] = toml_edit::value(clean.gpu);
+        doc["ffmpeg"] = toml_edit::value(clean.ffmpeg);
+        doc["glint"] = toml_edit::value(clean.glint);
+        doc["providers"] = toml_edit::value(arr);
+
+        if let Some(parent) = global_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+        }
+        std::fs::write(global_path, doc.to_string())
+            .with_context(|| format!("writing {}", global_path.display()))?;
         Ok(())
     }
 }
@@ -2944,5 +3196,210 @@ mod remote_gateway_tests {
         assert!(!Config::remove_remote_at(&path, "a").unwrap());
         let parsed: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed.remote_hosts().iter().map(|h| h.name.clone()).collect::<Vec<_>>(), vec!["b"]);
+    }
+}
+
+#[cfg(test)]
+mod build_prefs_tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_missing_files_return_default_first_run_and_lume_default_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_global = dir.path().join("missing_global.toml");
+        let missing_local = dir.path().join("missing_local.toml");
+
+        let (prefs, info) =
+            Config::load_build_prefs_from(&missing_global, Some(&missing_local));
+        assert_eq!(prefs, BuildPrefs::default_first_run());
+        assert!(prefs.lume);
+        assert!(prefs.native);
+        assert!(!prefs.rust && !prefs.gpu && !prefs.ffmpeg && !prefs.glint);
+        assert_eq!(
+            prefs.providers,
+            crate::provider_registry::ProviderRegistry::builtin_names()
+        );
+        assert!(!info.from_global);
+        assert!(!info.seeded_from_workspace);
+        assert!(!info.sanitized_opencode_conflict);
+
+        // Empty existing files also yield default_first_run without claiming global/workspace seed.
+        let empty_global = dir.path().join("empty_global.toml");
+        let empty_local = dir.path().join("empty_local.toml");
+        std::fs::write(&empty_global, "# just a comment\n").unwrap();
+        std::fs::write(&empty_local, "provider = \"claude\"\n").unwrap();
+        let (prefs2, info2) =
+            Config::load_build_prefs_from(&empty_global, Some(&empty_local));
+        assert_eq!(prefs2, BuildPrefs::default_first_run());
+        assert!(!info2.from_global);
+        assert!(!info2.seeded_from_workspace);
+
+        // Config::default() and serde default lume = true + INCLUDE_LUME build arg.
+        let cfg_default = Config::default();
+        assert!(cfg_default.lume);
+        assert_eq!(
+            cfg_default.docker_build_args().get("INCLUDE_LUME").map(String::as_str),
+            Some("true")
+        );
+        let parsed_empty: Config = toml::from_str("").unwrap();
+        assert!(parsed_empty.lume);
+    }
+
+    #[test]
+    fn legacy_workspace_seeds_when_global_has_no_build_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("config.toml");
+        let local = dir.path().join(".nemesis8.toml");
+
+        // Global exists with unrelated settings only.
+        std::fs::write(&global, "provider = \"codex\"\n\n[integrations]\nhyperia = true\n").unwrap();
+        // Workspace has legacy build settings.
+        std::fs::write(
+            &local,
+            "rust = true\nffmpeg = true\nproviders = [\"codex\", \"claude\"]\n",
+        )
+        .unwrap();
+
+        let (prefs, info) = Config::load_build_prefs_from(&global, Some(&local));
+        assert!(!info.from_global);
+        assert!(info.seeded_from_workspace);
+        assert!(!info.sanitized_opencode_conflict);
+        assert!(prefs.lume, "unset keys inherit default_first_run");
+        assert!(prefs.native, "unset native stays true from default_first_run");
+        assert!(prefs.rust);
+        assert!(prefs.ffmpeg);
+        assert_eq!(prefs.providers, vec!["claude".to_string(), "codex".to_string()]);
+
+        // If workspace specifies build keys matching default_first_run, seeded_from_workspace is false.
+        let local_same = dir.path().join("same.toml");
+        std::fs::write(&local_same, "lume = true\nnative = true\n").unwrap();
+        let (prefs_same, info_same) = Config::load_build_prefs_from(&global, Some(&local_same));
+        assert_eq!(prefs_same, BuildPrefs::default_first_run());
+        assert!(!info_same.seeded_from_workspace);
+    }
+
+    #[test]
+    fn global_overrides_workspace_once_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("config.toml");
+        let local = dir.path().join(".nemesis8.toml");
+
+        std::fs::write(
+            &local,
+            "rust = true\ngpu = true\nproviders = [\"grok\"]\n",
+        )
+        .unwrap();
+
+        // Save global prefs with rust=false, glint=true.
+        let saved = BuildPrefs {
+            lume: false,
+            native: true,
+            rust: false,
+            gpu: false,
+            ffmpeg: false,
+            glint: true,
+            providers: vec!["claude".to_string(), "codex".to_string()],
+        };
+        Config::save_build_prefs_to(&global, &saved).unwrap();
+
+        let (loaded, info) = Config::load_build_prefs_from(&global, Some(&local));
+        assert!(info.from_global);
+        assert!(!info.seeded_from_workspace, "workspace ignored once global has build keys");
+        assert_eq!(loaded, saved);
+    }
+
+    #[test]
+    fn sanitizes_opencode_and_opencode2_conflict_on_load_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("config.toml");
+        std::fs::write(
+            &global,
+            "providers = [\"opencode2\", \"claude\", \"opencode\", \"claude\"]\n",
+        )
+        .unwrap();
+
+        let (loaded, info) = Config::load_build_prefs_from(&global, None);
+        assert!(info.from_global);
+        assert!(info.sanitized_opencode_conflict);
+        assert_eq!(loaded.providers, vec!["claude".to_string(), "opencode".to_string()]);
+
+        // Saving an unsanitized BuildPrefs writes only the sanitized list.
+        let out_path = dir.path().join("saved.toml");
+        let dirty = BuildPrefs {
+            providers: vec![
+                "opencode2".to_string(),
+                "opencode".to_string(),
+                "antigravity".to_string(),
+            ],
+            ..BuildPrefs::default_first_run()
+        };
+        Config::save_build_prefs_to(&out_path, &dirty).unwrap();
+        let raw = std::fs::read_to_string(&out_path).unwrap();
+        assert!(!raw.contains("opencode2"), "opencode2 must be stripped on save: {raw}");
+        let (reloaded, info2) = Config::load_build_prefs_from(&out_path, None);
+        assert!(!info2.sanitized_opencode_conflict);
+        assert_eq!(
+            reloaded.providers,
+            vec!["antigravity".to_string(), "opencode".to_string()]
+        );
+    }
+
+    #[test]
+    fn save_build_prefs_preserves_comments_env_mounts_and_remotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("nested").join("config.toml");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+
+        let seed = r#"# User's global nemesis8 configuration — keep this header!
+provider = "claude" # inline comment preserved
+gateway_auto_start = true
+
+[env]
+# Custom env comment
+HYPERIA_URL = "http://host.docker.internal:9800"
+env_imports = ["OPENAI_API_KEY"]
+
+[[mounts]]
+host = "/opt/data"
+container = "/workspace/data"
+mode = "ro"
+
+[[remotes]]
+name = "lab"
+url = "http://lab.local:9801"
+"#;
+        std::fs::write(&global, seed).unwrap();
+
+        let prefs = BuildPrefs {
+            lume: true,
+            native: false,
+            rust: true,
+            gpu: false,
+            ffmpeg: true,
+            glint: true,
+            providers: vec!["claude".to_string(), "opencode2".to_string()],
+        };
+        Config::save_build_prefs_to(&global, &prefs).unwrap();
+
+        let text = std::fs::read_to_string(&global).unwrap();
+        assert!(text.contains("# User's global nemesis8 configuration — keep this header!"), "{text}");
+        assert!(text.contains("# inline comment preserved"), "{text}");
+        assert!(text.contains("# Custom env comment"), "{text}");
+        assert!(text.contains("HYPERIA_URL = \"http://host.docker.internal:9800\""), "{text}");
+
+        // Full Config round-trips cleanly with [env], [[mounts]], and [[remotes]] intact.
+        let cfg: Config = toml::from_str(&text).expect("valid Config TOML after save");
+        assert_eq!(cfg.provider.0, "claude");
+        assert_eq!(cfg.gateway_auto_start, Some(true));
+        assert_eq!(cfg.env.env_imports, vec!["OPENAI_API_KEY".to_string()]);
+        assert_eq!(cfg.mounts.len(), 1);
+        assert_eq!(cfg.mounts[0].container, "/workspace/data");
+        assert_eq!(cfg.remotes.len(), 1);
+        assert_eq!(cfg.remotes[0].name, "lab");
+        assert!(cfg.lume && !cfg.native && cfg.rust && !cfg.gpu && cfg.ffmpeg && cfg.glint);
+
+        let (reloaded, info) = Config::load_build_prefs_from(&global, None);
+        assert!(info.from_global);
+        assert_eq!(reloaded, prefs);
     }
 }
