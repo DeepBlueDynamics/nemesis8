@@ -59,9 +59,10 @@ pub enum Outcome {
     /// like Build — the TUI exits, the panel owns the terminal, then main.rs
     /// re-launches the home screen.
     LogPane,
-    /// Rebuild the Docker image (Config → Build image). The control room exits
-    /// and main.rs runs the build flow on the now-free terminal.
-    Build,
+    /// Rebuild the Docker image (Config ▸ Build image, or the `b`-key Build
+    /// modal's [ Start build ]). The control room exits and main.rs builds
+    /// in-process on the now-free terminal, then re-launches the home screen.
+    Build(crate::config::BuildRunRequest),
     /// Run a Troubleshooting fix script (antigravity_wipe.sh) with the given
     /// subcommand (the menu sends "image"). The control room exits so the script's
     /// own y/N confirmation (default no) can prompt on the free terminal; main.rs
@@ -189,6 +190,7 @@ const KEYS: &[(&str, &str, Bar)] = &[
     // The Top variant is retained for the type but no key uses it now.
     ("n", "new", Bar::Bot),
     ("t", "tools", Bar::Bot),
+    ("b", "build", Bar::Bot),
     ("⏎", "open", Bar::Bot),
     ("a", "attach/resume", Bar::Bot),
     (".", "resume here", Bar::Bot),
@@ -539,6 +541,7 @@ struct State {
     dflt_danger: bool,
     tools: Option<ToolsModal>,  // tools picker overlay (add/remove MCP tools)
     config: Option<ConfigModal>, // Config menu overlay (validate / init / reset)
+    build: Option<BuildModal>,  // build modal (b / Config ▸ Build image)
     avail_tools: Vec<String>,   // image built-in tool filenames (from bg fetch)
     cwd_config: PathBuf,        // cwd workspace .nemesis8.toml (New-session target)
     provider_hints: HashMap<String, String>, // provider name (lc) → model-picker hint
@@ -721,6 +724,7 @@ pub fn run(
         dflt_danger: init_danger,
         tools: None,
         config: None,
+        build: None,
         avail_tools: Vec::new(),
         cwd_config: ctx.config_path.clone(),
         provider_hints,
@@ -912,6 +916,9 @@ pub fn run(
                 }
                 if st.modal.is_some() {
                     draw_modal(f, area, &st);
+                }
+                if st.build.is_some() {
+                    draw_build(f, area, &st);
                 }
                 if st.tools.is_some() {
                     draw_tools(f, area, &st);
@@ -2294,6 +2301,567 @@ fn draw_modal(f: &mut ratatui::Frame, area: Rect, st: &State) {
     }
 }
 
+// ── build modal ──────────────────────────────────────────────────────────────
+
+/// Layer checkboxes for the build modal — (label, size hint), the exact strings
+/// and order the CLI picker (`BuildPickerState` in picker.rs) renders. Index i
+/// maps to prefs fields [lume, native, rust, gpu, ffmpeg, glint].
+const BUILD_LAYER_LABELS: [(&str, &str); 6] = [
+    ("LUME search", "+35 MB"),
+    (
+        "C/C++ build toolchain — gcc/make + headers (build C / node-gyp, link Rust)",
+        "+300 MB",
+    ),
+    (
+        "Rust toolchain — rustup/cargo/rustc, system-wide (agents can cargo build; pairs with the C toolchain for linking)",
+        "+900 MB",
+    ),
+    (
+        "NVIDIA GPU support — CUDA runtime + cuDNN (then run with `n8 --gpu`)",
+        "+3.6 GB",
+    ),
+    ("ffmpeg — static build", "+80 MB"),
+    (
+        "glint — terminal dashboard app (run from New → Type: App)",
+        "+15 MB",
+    ),
+];
+
+/// The two rebuild toggles — EPHEMERAL (this build only), never persisted.
+const BUILD_REBUILD_LABELS: [&str; 2] = [
+    "Update provider CLIs (--pull + bust cache)",
+    "Full rebuild (--no-cache --pull)",
+];
+
+/// `b` / `Config ▸ Build image` modal: image layers, rebuild toggles, agent
+/// CLIs, [ Start build ]. Mirrors the CLI picker's checkbox model
+/// (`BuildPickerState::toggle_at`/`build_doc_lines` in picker.rs — copied, not
+/// shared, to keep the two files' ownership disjoint). `s` persists build
+/// defaults; `Esc`/`q`/click-outside close in place; ONLY `[ Start build ]`
+/// leaves the TUI (Flow::Return(Outcome::Build)).
+struct BuildModal {
+    /// 6 persisted layers as (label, size hint, checked).
+    checks: [(&'static str, &'static str, bool); 6],
+    /// 2 ephemeral rebuild toggles as (label, checked).
+    rebuilds: [(&'static str, bool); 2],
+    /// All installable agent CLIs (name, checked) from
+    /// `ProviderRegistry::installable_builtins()`.
+    provs: Vec<(String, bool)>,
+    /// Cursor over INTERACTIVE rows only (0..=start_row); blanks and headers
+    /// are never selectable (no dead keypresses).
+    sel: usize,
+    /// Top visible document line — clamped every frame by the same math the
+    /// click decode uses, so a click always lands on the row the user sees.
+    /// Cell because draw() gets &State (the dispatch site borrows immutably).
+    scroll: std::cell::Cell<usize>,
+    /// Transient feedback footer line (load note at open, then key feedback).
+    status: Option<String>,
+    /// Test seam: None → `Config::save_build_prefs` (the real global config);
+    /// Some(p) → `Config::save_build_prefs_to(p)`. Never set outside tests.
+    save_path_override: Option<std::path::PathBuf>,
+    // Cached draw geometry — the mouse handler maps clicks with exactly the
+    // rects the last painted frame used (the tools picker caches the same).
+    // Cells for the same borrow reason as `scroll`.
+    last_modal: std::cell::Cell<Rect>,
+    last_list: std::cell::Cell<Rect>,
+    last_page_step: std::cell::Cell<usize>,
+}
+
+impl BuildModal {
+    /// Seed from loaded build prefs + their load notes (+ all installable
+    /// agent CLIs, checked per `initial.providers`).
+    fn new(
+        initial: &crate::config::BuildPrefs,
+        info: &crate::config::BuildPrefsLoadInfo,
+    ) -> Self {
+        let checks = [
+            (BUILD_LAYER_LABELS[0].0, BUILD_LAYER_LABELS[0].1, initial.lume),
+            (BUILD_LAYER_LABELS[1].0, BUILD_LAYER_LABELS[1].1, initial.native),
+            (BUILD_LAYER_LABELS[2].0, BUILD_LAYER_LABELS[2].1, initial.rust),
+            (BUILD_LAYER_LABELS[3].0, BUILD_LAYER_LABELS[3].1, initial.gpu),
+            (BUILD_LAYER_LABELS[4].0, BUILD_LAYER_LABELS[4].1, initial.ffmpeg),
+            (BUILD_LAYER_LABELS[5].0, BUILD_LAYER_LABELS[5].1, initial.glint),
+        ];
+        let rebuilds = [
+            (BUILD_REBUILD_LABELS[0], false),
+            (BUILD_REBUILD_LABELS[1], false),
+        ];
+        // Load notes (info wins over nothing): a workspace-seed and a sanitize
+        // conflict don't normally co-occur; the conflict note is the louder one.
+        let status = if info.sanitized_opencode_conflict {
+            Some("opencode + opencode2 conflict sanitized: kept opencode".to_string())
+        } else if info.seeded_from_workspace {
+            Some("seeded from workspace config — save or build to store globally".to_string())
+        } else {
+            None
+        };
+        Self {
+            checks,
+            rebuilds,
+            provs: crate::provider_registry::ProviderRegistry::installable_builtins()
+                .into_iter()
+                .map(|(name, _)| {
+                    let checked = initial.providers.iter().any(|p| p == &name);
+                    (name, checked)
+                })
+                .collect(),
+            sel: 0,
+            scroll: std::cell::Cell::new(0),
+            status,
+            save_path_override: None,
+            last_modal: std::cell::Cell::new(Rect::default()),
+            last_list: std::cell::Cell::new(Rect::default()),
+            last_page_step: std::cell::Cell::new(8),
+        }
+    }
+
+    fn start_row(&self) -> usize {
+        self.checks.len() + self.rebuilds.len() + self.provs.len()
+    }
+
+    /// The persisted prefs the modal currently shows (sanitize keeps the
+    /// opencode↔opencode2 invariant even if the lists drift).
+    fn prefs_snapshot(&self) -> crate::config::BuildPrefs {
+        let mut prefs = crate::config::BuildPrefs {
+            lume: self.checks[0].2,
+            native: self.checks[1].2,
+            rust: self.checks[2].2,
+            gpu: self.checks[3].2,
+            ffmpeg: self.checks[4].2,
+            glint: self.checks[5].2,
+            providers: self
+                .provs
+                .iter()
+                .filter(|(_, c)| *c)
+                .map(|(n, _)| n.clone())
+                .collect(),
+        };
+        prefs.sanitize();
+        prefs
+    }
+
+    /// The [ Start build ] payload: current prefs + the two ephemeral toggles.
+    fn request(&self) -> crate::config::BuildRunRequest {
+        crate::config::BuildRunRequest {
+            prefs: self.prefs_snapshot(),
+            update_providers: self.rebuilds[0].1,
+            no_cache: self.rebuilds[1].1,
+        }
+    }
+
+    /// Toggle interactive row `idx` (never the Start row). Same split as
+    /// `BuildPickerState::toggle_at`; checking `opencode` unchecks `opencode2`
+    /// and vice versa, with a note (they collide on `/usr/local/bin/opencode`).
+    fn toggle_at(&mut self, idx: usize) {
+        let n_layers = self.checks.len();
+        let n_rebuilds = self.rebuilds.len();
+        if idx < n_layers {
+            self.checks[idx].2 = !self.checks[idx].2;
+        } else if idx < n_layers + n_rebuilds {
+            let r = idx - n_layers;
+            self.rebuilds[r].1 = !self.rebuilds[r].1;
+        } else if idx < self.start_row() {
+            let j = idx - n_layers - n_rebuilds;
+            let on = !self.provs[j].1;
+            self.provs[j].1 = on;
+            if on {
+                let name = self.provs[j].0.clone();
+                let other = match name.as_str() {
+                    "opencode" => Some("opencode2"),
+                    "opencode2" => Some("opencode"),
+                    _ => None,
+                };
+                if let Some(other) = other {
+                    if let Some(o) = self.provs.iter_mut().find(|(n, _)| *n == other) {
+                        if o.1 {
+                            o.1 = false;
+                            self.status = Some(format!(
+                                "opencode and opencode2 are mutually exclusive — kept {name}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The modal body — one line per document row — plus the maps that make
+    /// selection and click decoding a single source:
+    /// - `line_to_sel`: the interactive row under each visual line
+    ///   (None = spacer/header — navigation and clicks skip these);
+    /// - `sel_to_line`: the visual line each interactive row renders on.
+    /// Draw, scroll clamping and mouse hit-testing all read from here.
+    fn doc(&self) -> (Vec<Line<'static>>, Vec<Option<usize>>, Vec<usize>) {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut line_to_sel: Vec<Option<usize>> = Vec::new();
+        let mut sel_to_line: Vec<usize> = Vec::with_capacity(self.start_row() + 1);
+
+        for (i, (label, size, checked)) in self.checks.iter().enumerate() {
+            let selected = self.sel == i;
+            let boxs = if *checked { "[x]" } else { "[ ]" };
+            let base = if selected {
+                Style::default().bg(Color::Indexed(238)).fg(Color::White)
+            } else if *checked {
+                Style::default().fg(Color::White)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            sel_to_line.push(lines.len());
+            line_to_sel.push(Some(i));
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {boxs}  "), base),
+                Span::styled((*label).to_string(), base),
+                Span::raw("  "),
+                Span::styled((*size).to_string(), Style::default().fg(Color::Indexed(244))),
+            ]));
+        }
+
+        lines.push(Line::from(""));
+        line_to_sel.push(None);
+        lines.push(Line::from(Span::styled(
+            "  Rebuild options (this build only):",
+            Style::default().fg(Color::Indexed(244)),
+        )));
+        line_to_sel.push(None);
+
+        let rebuild_base = self.checks.len();
+        for (r, (label, checked)) in self.rebuilds.iter().enumerate() {
+            let idx = rebuild_base + r;
+            let selected = self.sel == idx;
+            let boxs = if *checked { "[x]" } else { "[ ]" };
+            let base = if selected {
+                Style::default().bg(Color::Indexed(238)).fg(Color::White)
+            } else if *checked {
+                Style::default().fg(Color::White)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            sel_to_line.push(lines.len());
+            line_to_sel.push(Some(idx));
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {boxs}  "), base),
+                Span::styled((*label).to_string(), base),
+            ]));
+        }
+
+        lines.push(Line::from(""));
+        line_to_sel.push(None);
+        lines.push(Line::from(Span::styled(
+            "  Agent CLIs to install (uncheck to skip):",
+            Style::default().fg(Color::Indexed(244)),
+        )));
+        line_to_sel.push(None);
+
+        let prov_base = self.checks.len() + self.rebuilds.len();
+        for (j, (name, checked)) in self.provs.iter().enumerate() {
+            let idx = prov_base + j;
+            let selected = self.sel == idx;
+            let boxs = if *checked { "[x]" } else { "[ ]" };
+            let base = if selected {
+                Style::default().bg(Color::Indexed(238)).fg(Color::White)
+            } else if *checked {
+                Style::default().fg(Color::White)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            sel_to_line.push(lines.len());
+            line_to_sel.push(Some(idx));
+            let mut spans = vec![
+                Span::styled(format!(" {boxs}  "), base),
+                Span::styled(name.clone(), base),
+            ];
+            if name == "opencode2" {
+                spans.push(Span::styled(
+                    "  (opt-in 2.x; conflicts with opencode)",
+                    Style::default().fg(Color::Indexed(244)),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+
+        lines.push(Line::from(""));
+        line_to_sel.push(None);
+
+        let start_row = self.start_row();
+        let start_sel = self.sel == start_row;
+        let start_style = if start_sel {
+            Style::default().bg(Color::Green).fg(Color::Black).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+        };
+        sel_to_line.push(lines.len());
+        line_to_sel.push(Some(start_row));
+        lines.push(Line::from(Span::styled("  [ Start build ]  ", start_style)));
+
+        (lines, line_to_sel, sel_to_line)
+    }
+}
+
+/// What a key/mouse event asks the modal to do. `Start` means "persist prefs
+/// and leave the TUI" — the only action here that exits the control room.
+enum BuildAction {
+    Continue,
+    Close,
+    Start,
+}
+
+/// Keep `scroll` so the document line `target` is inside
+/// `[scroll, scroll + avail)` at any size, clamped to the end (bottom-full,
+/// like clamp_tools_scroll); 0 when there's nothing to scroll or no room.
+fn build_clamp_scroll(scroll: usize, target: usize, total: usize, avail: usize) -> usize {
+    if avail == 0 || total == 0 {
+        return 0;
+    }
+    let target = target.min(total - 1);
+    if total <= avail {
+        return 0;
+    }
+    if target < scroll {
+        target
+    } else if target >= scroll + avail {
+        (target + 1 - avail).min(total - avail)
+    } else {
+        scroll
+    }
+}
+
+/// In-modal keys. `Esc`/`q`/Ctrl+C CLOSE — the TUI keeps running; only
+/// [ Start build ] (Enter on the Start row, or Ctrl+Enter anywhere) returns
+/// BuildAction::Start. `b` in here is a plain swallow (the overlay branch sits
+/// before the global key match, so it can never re-open itself).
+fn build_on_key(b: &mut BuildModal, code: KeyCode, mods: KeyModifiers) -> BuildAction {
+    if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
+        return BuildAction::Close;
+    }
+    let last = b.start_row();
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => BuildAction::Close,
+        KeyCode::Up | KeyCode::Char('k') => {
+            b.sel = b.sel.saturating_sub(1);
+            BuildAction::Continue
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            b.sel = (b.sel + 1).min(last);
+            BuildAction::Continue
+        }
+        KeyCode::PageUp => {
+            let step = b.last_page_step.get().max(1);
+            b.sel = b.sel.saturating_sub(step);
+            BuildAction::Continue
+        }
+        KeyCode::PageDown => {
+            let step = b.last_page_step.get().max(1);
+            b.sel = (b.sel + step).min(last);
+            BuildAction::Continue
+        }
+        KeyCode::Home => {
+            b.sel = 0;
+            BuildAction::Continue
+        }
+        KeyCode::End => {
+            b.sel = last;
+            BuildAction::Continue
+        }
+        KeyCode::Char(' ') => {
+            // Space toggles; on the [ Start build ] row it does nothing (that
+            // row submits with Enter, per the brief) — never toggles nothing.
+            if b.sel < last {
+                b.toggle_at(b.sel);
+            }
+            BuildAction::Continue
+        }
+        KeyCode::Enter if mods.contains(KeyModifiers::CONTROL) => BuildAction::Start,
+        KeyCode::Enter => {
+            if b.sel == last {
+                BuildAction::Start
+            } else {
+                BuildAction::Continue
+            }
+        }
+        KeyCode::Char('s') => {
+            let prefs = b.prefs_snapshot();
+            let res = match &b.save_path_override {
+                None => crate::config::Config::save_build_prefs(&prefs),
+                Some(p) => crate::config::Config::save_build_prefs_to(p, &prefs),
+            };
+            b.status = Some(match res {
+                Ok(()) => "saved build defaults".to_string(),
+                Err(e) => format!("save failed: {e}"),
+            });
+            BuildAction::Continue
+        }
+        _ => BuildAction::Continue,
+    }
+}
+
+/// In-modal mouse: wheel moves the interactive selection one notch clamped (no
+/// wrap — same discipline as the New-session pulldowns); clicks decode through
+/// `doc()` + the cached draw rects, so a scrolled click lands on the row the
+/// user sees; a click outside the box closes the modal in place.
+fn build_on_mouse(b: &mut BuildModal, m: event::MouseEvent) -> BuildAction {
+    let last = b.start_row();
+    let (col, row) = (m.column, m.row);
+    match m.kind {
+        MouseEventKind::ScrollUp => {
+            b.sel = b.sel.saturating_sub(1);
+            BuildAction::Continue
+        }
+        MouseEventKind::ScrollDown => {
+            b.sel = (b.sel + 1).min(last);
+            BuildAction::Continue
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if !hit(b.last_modal.get(), col, row) {
+                return BuildAction::Close;
+            }
+            let list = b.last_list.get();
+            if list.height > 0
+                && row >= list.y
+                && row < list.y.saturating_add(list.height)
+                && hit_col(list, col)
+            {
+                let (_, line_to_sel, _) = b.doc();
+                let doc_idx = b.scroll.get() + (row - list.y) as usize;
+                if let Some(Some(sel_idx)) = line_to_sel.get(doc_idx).copied() {
+                    b.sel = sel_idx;
+                    if sel_idx == last {
+                        return BuildAction::Start;
+                    }
+                    b.toggle_at(sel_idx);
+                }
+            }
+            BuildAction::Continue
+        }
+        _ => BuildAction::Continue,
+    }
+}
+
+/// Open the build modal from the Control Room: seeds prefs from the workspace
+/// (global-first, workspace as first-run seed — `load_build_prefs` semantics)
+/// surface their load notes in the footer.
+fn open_build_modal(st: &mut State) {
+    // cwd_config is the workspace's .nemesis8.toml path; load_build_prefs takes
+    // the workspace directory and joins the file name itself (Commit 1).
+    let dir = st.cwd_config.parent().map(|p| p.to_path_buf());
+    let (prefs, info) = crate::config::Config::load_build_prefs(dir.as_deref());
+    st.build = Some(BuildModal::new(&prefs, &info));
+}
+
+/// Wire the key event into the open build modal, mapping BuildAction to state
+/// changes + Flow. Start persists the prefs FIRST (via the test seam when one
+/// is set) and only then leaves the TUI; a failed save keeps the modal open.
+fn handle_build_key_input(st: &mut State, code: KeyCode, mods: KeyModifiers) -> Option<Flow> {
+    let action = build_on_key(st.build.as_mut().unwrap(), code, mods);
+    match action {
+        BuildAction::Continue => Some(Flow::Continue),
+        BuildAction::Close => {
+            st.build = None;
+            Some(Flow::Continue)
+        }
+        BuildAction::Start => {
+            let b = st.build.as_mut().unwrap();
+            let req = b.request();
+            let save = match &b.save_path_override {
+                None => crate::config::Config::save_build_prefs(&req.prefs),
+                Some(p) => crate::config::Config::save_build_prefs_to(p, &req.prefs),
+            };
+            if let Err(e) = save {
+                b.status = Some(format!("save failed: {e}"));
+                return Some(Flow::Continue);
+            }
+            st.build = None;
+            Some(Flow::Return(Some(Outcome::Build(req))))
+        }
+    }
+}
+
+/// Wire a mouse event into the open build modal (Start does the same
+/// save-then-return dance as keys).
+fn handle_build_mouse_input(st: &mut State, m: event::MouseEvent) -> Option<Flow> {
+    let action = build_on_mouse(st.build.as_mut().unwrap(), m);
+    match action {
+        BuildAction::Continue => Some(Flow::Continue),
+        BuildAction::Close => {
+            st.build = None;
+            Some(Flow::Continue)
+        }
+        BuildAction::Start => handle_build_key_input(st, KeyCode::Enter, KeyModifiers::CONTROL),
+    }
+}
+
+/// Draw the build modal: bordered box (like ToolsModal) over a scrollable
+/// document; ▲/▼ right-aligned border titles when clipped; footer shows the
+/// transient status or the keys hint. Caches the painted rects for the mouse.
+fn draw_build(f: &mut ratatui::Frame, area: Rect, st: &State) {
+    let Some(b) = st.build.as_ref() else { return };
+    let w = 84u16.min(area.width.saturating_sub(2));
+    let h = 24u16.min(area.height.saturating_sub(2));
+    let modal = centered(area, w, h);
+    b.last_modal.set(modal);
+    let inner = Rect::new(
+        modal.x + 1,
+        modal.y + 1,
+        modal.width.saturating_sub(2),
+        modal.height.saturating_sub(2),
+    );
+    let rows = Layout::vertical([
+        Constraint::Length(1), // hint
+        Constraint::Min(1),    // list
+        Constraint::Length(1), // status
+    ])
+    .split(inner);
+
+    let (lines, _line_to_sel, sel_to_line) = b.doc();
+    let target = sel_to_line.get(b.sel).copied().unwrap_or(0);
+    let avail = rows[1].height as usize;
+    let scroll = build_clamp_scroll(b.scroll.get(), target, lines.len(), avail);
+    b.scroll.set(scroll);
+    b.last_page_step.set(avail.max(1));
+    b.last_list.set(rows[1]);
+    let more_above = scroll > 0;
+    let more_below = scroll + avail < lines.len();
+
+    f.render_widget(Clear, modal);
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title("  Build — image layers & agent CLIs  ");
+    if more_above {
+        block = block.title(Line::from(" ▲ ").right_aligned());
+    }
+    if more_below {
+        block = block.title_bottom(Line::from(" ▼ ").right_aligned());
+    }
+    f.render_widget(block, modal);
+
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "space toggle · s save defaults · ⏎ start build · esc close",
+            Style::default().fg(Color::Indexed(244)),
+        ))),
+        rows[0],
+    );
+
+    if avail > 0 && scroll < lines.len() {
+        let end = (scroll + avail).min(lines.len());
+        // No .wrap(): one document line must stay exactly one screen row or the
+        // scroll/click mapping would drift apart.
+        f.render_widget(
+            Paragraph::new(lines[scroll..end].to_vec()).scroll((0, 0)),
+            rows[1],
+        );
+    }
+
+    let status = match b.status.as_deref() {
+        Some(s) if !s.is_empty() => Line::from(Span::styled(s, Style::default().fg(Color::Yellow))),
+        _ => Line::from(Span::styled(
+            "rebuild options are per-build only (not saved) · ⏎ on [ Start build ] begins",
+            Style::default().fg(Color::Indexed(244)),
+        )),
+    };
+    f.render_widget(Paragraph::new(status), rows[2]);
+}
+
 // ── tools picker ─────────────────────────────────────────────────────────────
 
 /// Short label for a `.nemesis8.toml` path: its workspace directory name.
@@ -3373,6 +3941,14 @@ fn on_key(
         return Some(Flow::Continue);
     }
 
+    // Build modal (b / Config ▸ Build image) swallows keys; Esc closes it in
+    // place — the ONLY exit is [ Start build ]. Sits with the other overlays,
+    // BEFORE the global match, so pressing 'b' in here can't re-open itself
+    // (the same guard-order lesson the menu keys taught).
+    if st.build.is_some() {
+        return handle_build_key_input(st, code, mods);
+    }
+
     // New-session modal swallows all keys until closed/launched.
     if st.modal.is_some() {
         let np = st.providers.len().max(1);
@@ -3869,6 +4445,7 @@ fn on_key(
             let tgt = tools_target(st, sessions, sess_idx);
             open_tools_for(st, tgt);
         }
+        KeyCode::Char('b') => open_build_modal(st),
         KeyCode::Char('e') => return Some(Flow::Return(Some(Outcome::LogPane))),
         KeyCode::Char('/') => st.filtering = true,
         KeyCode::Tab | KeyCode::BackTab => st.tab = 1 - st.tab,
@@ -3960,7 +4537,10 @@ fn menu_select(st: &mut State, menu: usize, item: usize) -> Flow {
         1 => match item {
             // Config: Edit tools / Build image / Start-Stop gateway / Init config
             0 => open_tools_for(st, st.cwd_config.clone()), // Edit tools (cwd)
-            1 => return Flow::Return(Some(Outcome::Build)), // Build image (exits TUI)
+            1 => {
+                // Build image → the in-TUI build modal (no TUI exit).
+                open_build_modal(st);
+            }
             2 => {
                 st.confirm_gateway = Some(if gateway_running(st) {
                     GatewayConfirm::Stop
@@ -4046,6 +4626,12 @@ fn on_mouse(
     last: usize,
 ) -> Option<Flow> {
     let (col, row) = (m.column, m.row);
+    // Build modal grabs the mouse like the other overlays: wheel moves the
+    // selection, clicks decode through the same geometry draw painted, and a
+    // click outside the box closes it in place (the TUI keeps running).
+    if st.build.is_some() {
+        return handle_build_mouse_input(st, m);
+    }
     // Tools picker: click a row to toggle it, wheel to scroll, click-outside to
     // close. The add-server form is keyboard-only, so swallow clicks there.
     if st.tools.is_some() {
@@ -4674,6 +5260,301 @@ mod tests {
         assert!(content.contains("provider8"), "selected row is on screen");
         assert!(content.contains(" ▲ "), "scrolled list shows the more-above arrow");
         assert!(!content.contains("provider0"), "scrolled-out rows stay off screen");
+    }
+
+    // ── Build modal (b / Config ▸ Build image) ──────────────────────────────
+
+    /// Minimal State for the build-modal wiring tests (menu door + key/mouse
+    /// handlers). Render tests only need `st.build` to be populated.
+    fn build_test_state() -> State {
+        State {
+            tab: 0,
+            sel: [0, 0],
+            tstate: [TableState::default(), TableState::default()],
+            query: String::new(),
+            filtering: false,
+            menu_open: None,
+            menu_sel: 0,
+            status: String::new(),
+            menu_x: Vec::new(),
+            detail: None,
+            confirm_kill: None,
+            confirm_delete: None,
+            confirm_gateway: None,
+            needs_config_prompt: false,
+            pin_sel: None,
+            help: None,
+            modal: None,
+            providers: Vec::new(),
+            app_names: Vec::new(),
+            models: None,
+            dflt_provider: 0,
+            dflt_model: String::new(),
+            dflt_danger: false,
+            tools: None,
+            config: None,
+            build: None,
+            avail_tools: Vec::new(),
+            cwd_config: std::path::PathBuf::from("/tmp/n8-build-modal-test/.nemesis8.toml"),
+            provider_hints: HashMap::new(),
+            gateway_port: 9801,
+            gateway_status: String::new(),
+            remotes: Vec::new(),
+            remote_status: Vec::new(),
+            agent_hosts: HashMap::new(),
+            sess_click_map: Vec::new(),
+        }
+    }
+
+    fn test_build_modal() -> BuildModal {
+        let prefs = crate::config::BuildPrefs::default_first_run();
+        BuildModal::new(&prefs, &crate::config::BuildPrefsLoadInfo::default())
+    }
+
+    fn temp_prefs_path(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("n8-build-modal-test-{}-{tag}.toml", std::process::id()));
+        p
+    }
+
+    fn build_mouse_event(kind: event::MouseEventKind, col: u16, row: u16) -> event::MouseEvent {
+        event::MouseEvent { kind, column: col, row, modifiers: KeyModifiers::NONE }
+    }
+
+    #[test]
+    fn build_modal_doc_maps_and_row_math() {
+        let b = test_build_modal();
+        assert_eq!(b.start_row(), 20, "6 layers + 2 rebuilds + 12 providers = the Start row's index");
+        let (lines, line_to_sel, sel_to_line) = b.doc();
+        assert_eq!(lines.len(), 26, "visual lines: 6 layers, blank, header, 2, blank, header, 12, blank, start");
+        assert_eq!(sel_to_line.len(), 21, "21 interactive rows, sel 0..=20");
+        assert_eq!(line_to_sel.len(), 26);
+        // Known dead lines: 6 (blank), 7 (header), 10 (blank), 11 (header), 24 (blank).
+        for i in [6usize, 7, 10, 11, 24] {
+            assert_eq!(line_to_sel[i], None, "visual line {i} must not be interactive");
+        }
+        // The two maps are exact inverses over the interactive rows.
+        for (sel, &line) in sel_to_line.iter().enumerate() {
+            assert_eq!(line_to_sel[line], Some(sel));
+        }
+        // Navigation clamps at both ends — no dead keypresses anywhere.
+        let mut b2 = test_build_modal();
+        build_on_key(&mut b2, KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(b2.sel, 20);
+        build_on_key(&mut b2, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(b2.sel, 20, "Down clamps at the last interactive row");
+        build_on_key(&mut b2, KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(b2.sel, 0);
+        build_on_key(&mut b2, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(b2.sel, 0, "Up clamps at the first row");
+    }
+
+    #[test]
+    fn build_modal_esc_q_and_ctrl_c_close_in_place() {
+        for (code, mods) in [
+            (KeyCode::Esc, KeyModifiers::NONE),
+            (KeyCode::Char('q'), KeyModifiers::NONE),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let mut st = build_test_state();
+            st.build = Some(test_build_modal());
+            let flow = handle_build_key_input(&mut st, code, mods);
+            assert!(matches!(flow, Some(Flow::Continue)), "{code:?} must NOT leave the TUI");
+            assert!(st.build.is_none(), "{code:?} must close the modal");
+        }
+    }
+
+    #[test]
+    fn build_modal_b_key_is_swallowed_inside_the_modal() {
+        let mut st = build_test_state();
+        st.build = Some(test_build_modal());
+        let flow = handle_build_key_input(&mut st, KeyCode::Char('b'), KeyModifiers::NONE);
+        assert!(matches!(flow, Some(Flow::Continue)));
+        assert!(st.build.is_some(), "'b' inside the modal is a no-op, not a re-open");
+    }
+
+    #[test]
+    fn build_modal_menu_door_opens_the_modal_without_leaving_the_tui() {
+        let mut st = build_test_state();
+        let flow = menu_select(&mut st, 1, 1); // Config ▸ Build image
+        assert!(matches!(flow, Flow::Continue));
+        assert!(st.build.is_some(), "the menu arm opens the in-TUI modal");
+        assert!(KEYS.iter().any(|(k, w, bar)| *k == "b" && *w == "build" && *bar == Bar::Bot));
+    }
+
+    #[test]
+    fn build_modal_opencode_opencode2_are_mutually_exclusive() {
+        let mut b = test_build_modal();
+        let oc1 = b.provs.iter().position(|(n, _)| n == "opencode").unwrap();
+        let oc2 = b.provs.iter().position(|(n, _)| n == "opencode2").unwrap();
+        let toggle = |b: &mut BuildModal, sel: usize| {
+            b.sel = sel;
+            build_on_key(b, KeyCode::Char(' '), KeyModifiers::NONE);
+        };
+        // Ensure both start OFF so the first toggle actually turns one ON.
+        if b.provs[oc1].1 { toggle(&mut b, 8 + oc1); }
+        if b.provs[oc2].1 { toggle(&mut b, 8 + oc2); }
+        assert!(!b.provs[oc1].1 && !b.provs[oc2].1);
+        // opencode2 ON, then opencode ON → opencode2 flips off with the note.
+        toggle(&mut b, 8 + oc2);
+        assert!(b.provs[oc2].1);
+        toggle(&mut b, 8 + oc1);
+        assert!(b.provs[oc1].1, "checking opencode keeps opencode");
+        assert!(!b.provs[oc2].1, "checking opencode unchecks opencode2");
+        assert!(b.status.as_deref().unwrap().contains("mutually exclusive"));
+        // And the other direction.
+        toggle(&mut b, 8 + oc2);
+        assert!(b.provs[oc2].1, "checking opencode2 keeps opencode2");
+        assert!(!b.provs[oc1].1, "checking opencode2 unchecks opencode");
+    }
+
+    #[test]
+    fn build_modal_rebuild_toggles_flow_into_the_request_but_never_into_prefs() {
+        let mut b = test_build_modal();
+        b.sel = 6; // first rebuild row
+        build_on_key(&mut b, KeyCode::Char(' '), KeyModifiers::NONE);
+        b.sel = 7; // second rebuild row
+        build_on_key(&mut b, KeyCode::Char(' '), KeyModifiers::NONE);
+        let req = b.request();
+        assert!(req.update_providers);
+        assert!(req.no_cache);
+        // BuildPrefs structurally has no rebuild fields — assert the layers
+        // snapshot round-trips unchanged through the same code path saves use.
+        let path = temp_prefs_path("rebuilds");
+        crate::config::Config::save_build_prefs_to(&path, &b.prefs_snapshot()).unwrap();
+        let (loaded, _) = crate::config::Config::load_build_prefs_from(&path, None);
+        assert_eq!(loaded, b.prefs_snapshot());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn build_modal_s_saves_defaults_via_the_seam_and_stays_open() {
+        let mut st = build_test_state();
+        st.build = Some(test_build_modal());
+        let path = temp_prefs_path("save");
+        st.build.as_mut().unwrap().save_path_override = Some(path.clone());
+        let flow = handle_build_key_input(&mut st, KeyCode::Char('s'), KeyModifiers::NONE);
+        assert!(matches!(flow, Some(Flow::Continue)), "s must not leave the TUI");
+        assert!(st.build.is_some(), "s keeps the modal open");
+        assert_eq!(st.build.as_ref().unwrap().status.as_deref(), Some("saved build defaults"));
+        let (loaded, _) = crate::config::Config::load_build_prefs_from(&path, None);
+        assert_eq!(loaded, st.build.as_ref().unwrap().prefs_snapshot());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn build_modal_start_persists_first_then_returns_the_request() {
+        let mut st = build_test_state();
+        let mut b = test_build_modal();
+        let path = temp_prefs_path("start");
+        b.save_path_override = Some(path.clone());
+        b.sel = 2; // the Rust toolchain row
+        build_on_key(&mut b, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(b.checks[2].2);
+        build_on_key(&mut b, KeyCode::End, KeyModifiers::NONE); // sel → [ Start build ]
+        st.build = Some(b);
+        let flow = handle_build_key_input(&mut st, KeyCode::Enter, KeyModifiers::NONE);
+        let Some(Flow::Return(Some(Outcome::Build(req)))) = flow else {
+            panic!("Start build must Flow::Return(Some(Outcome::Build))");
+        };
+        assert!(req.prefs.rust, "the toggle survived into the request");
+        assert!(!req.update_providers && !req.no_cache, "ephemerals default off");
+        let (loaded, _) = crate::config::Config::load_build_prefs_from(&path, None);
+        assert!(loaded.rust, "prefs were persisted BEFORE returning");
+        assert!(st.build.is_none(), "Start closes the modal");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn build_modal_wheel_clamps_without_wrapping() {
+        let mut b = test_build_modal();
+        for _ in 0..30 {
+            build_on_mouse(&mut b, build_mouse_event(event::MouseEventKind::ScrollDown, 3, 3));
+        }
+        assert_eq!(b.sel, 20, "wheel clamps at the last interactive row (no wrap)");
+        for _ in 0..30 {
+            build_on_mouse(&mut b, build_mouse_event(event::MouseEventKind::ScrollUp, 3, 3));
+        }
+        assert_eq!(b.sel, 0, "wheel clamps at the first interactive row");
+    }
+
+    #[test]
+    fn build_modal_click_outside_closes_the_modal_in_place() {
+        let mut st = build_test_state();
+        let mut b = test_build_modal();
+        b.last_modal.set(Rect::new(0, 0, 80, 20));
+        st.build = Some(b);
+        let flow = handle_build_mouse_input(
+            &mut st,
+            build_mouse_event(event::MouseEventKind::Down(event::MouseButton::Left), 99, 4),
+        );
+        assert!(matches!(flow, Some(Flow::Continue)), "click-outside must NOT leave the TUI");
+        assert!(st.build.is_none(), "click outside the box closes the modal");
+    }
+
+    #[test]
+    fn build_modal_testbackend_scrolls_and_keeps_the_selected_row_visible() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut st = build_test_state();
+        st.build = Some(test_build_modal());
+        let first_prov = st.build.as_ref().unwrap().provs[0].0.clone();
+        let mut terminal = Terminal::new(TestBackend::new(100, 18)).unwrap();
+        terminal.draw(|f| draw_build(f, f.area(), &st)).unwrap();
+        let content = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect::<String>();
+        assert!(content.contains("LUME search"), "first row on screen at sel 0");
+        assert!(content.contains("▼"), "26 doc lines in a 12-row list → more-below");
+        assert!(!content.contains(&first_prov), "{first_prov} is below the fold at sel 0");
+        // End → the Start row is on screen, the top scrolled away, ▲ shows.
+        build_on_key(st.build.as_mut().unwrap(), KeyCode::End, KeyModifiers::NONE);
+        assert_eq!(st.build.as_ref().unwrap().sel, 20);
+        terminal.draw(|f| draw_build(f, f.area(), &st)).unwrap();
+        let content = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect::<String>();
+        assert!(content.contains("Start build"), "the selected last row is on screen");
+        assert!(content.contains("▲"), "scrolled to the end → more-above");
+        assert!(!content.contains("LUME search"), "the top scrolled out");
+        // 12-row terminal: modal caps at 10 (24 cap / area-2), list 8 — no panic.
+        let mut st2 = build_test_state();
+        st2.build = Some(test_build_modal());
+        let mut terminal2 = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal2.draw(|f| draw_build(f, f.area(), &st2)).unwrap();
+    }
+
+    #[test]
+    fn build_modal_click_decodes_through_the_scrolled_geometry() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut st = build_test_state();
+        let mut b = test_build_modal();
+        let path = temp_prefs_path("click");
+        b.save_path_override = Some(path.clone());
+        st.build = Some(b);
+        let mut terminal = Terminal::new(TestBackend::new(100, 18)).unwrap();
+        // Two draws so the cached rects match the scrolled state exactly.
+        terminal.draw(|f| draw_build(f, f.area(), &st)).unwrap();
+        build_on_key(st.build.as_mut().unwrap(), KeyCode::End, KeyModifiers::NONE);
+        terminal.draw(|f| draw_build(f, f.area(), &st)).unwrap();
+        let list = st.build.as_ref().unwrap().last_list.get();
+        let scroll = st.build.as_ref().unwrap().scroll.get();
+        // At the end view (scroll 14 of 26 lines, 12 visible) the [ Start build ]
+        // row is doc line 25 → screen row list.y + (25 - 14).
+        let (_, line_to_sel, _) = test_build_modal().doc();
+        assert_eq!(line_to_sel[25], Some(20));
+        assert!(scroll <= 25 && 25 - scroll < 12, "start row must be on screen");
+        let expected = st.build.as_ref().unwrap().prefs_snapshot();
+        let flow = handle_build_mouse_input(
+            &mut st,
+            build_mouse_event(
+                event::MouseEventKind::Down(event::MouseButton::Left),
+                list.x + 4,
+                list.y + (25 - scroll) as u16,
+            ),
+        );
+        assert!(matches!(flow, Some(Flow::Return(Some(Outcome::Build(_))))), "a click on the visible [ Start build ] submits — never a mis-mapped row");
+        assert!(st.build.is_none());
+        let (loaded, _) = crate::config::Config::load_build_prefs_from(&path, None);
+        assert_eq!(loaded, expected, "the click's save wrote exactly the modal's prefs");
+        std::fs::remove_file(&path).ok();
     }
 }
 
