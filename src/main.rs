@@ -595,7 +595,7 @@ async fn main() -> Result<()> {
                     &nemesis8::provider_registry::ProviderRegistry::installable_builtins(),
                     note,
                 )? {
-                    Some(mut req) => {
+                    Some(req) => {
                         // Persist BEFORE building so a cancelled/failed docker
                         // run still remembers what was asked for.
                         if let Err(e) = nemesis8::config::Config::save_build_prefs(&req.prefs) {
@@ -619,6 +619,9 @@ async fn main() -> Result<()> {
                     no_lume,
                     providers_flag.as_deref(),
                 );
+                if providers_flag.is_some() && prefs.providers.is_empty() {
+                    anyhow::bail!("--providers must list at least one provider");
+                }
                 nemesis8::config::BuildRunRequest { prefs, update_providers, no_cache }
             };
             execute_image_build(&docker, &config, &req, pull, from_source, json_progress).await?;

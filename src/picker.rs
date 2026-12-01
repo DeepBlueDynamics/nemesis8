@@ -607,6 +607,15 @@ impl BuildPickerState {
         }
     }
 
+    fn try_submit(&mut self) -> BuildPickerOutcome {
+        if !self.provs.iter().any(|(_, c)| *c) {
+            self.status = Some("pick at least one agent CLI to install".to_string());
+            BuildPickerOutcome::Continue
+        } else {
+            BuildPickerOutcome::Submit(self.build_request())
+        }
+    }
+
     fn toggle_at(&mut self, idx: usize) {
         let n_layers = self.checks.len();
         let n_rebuilds = self.rebuilds.len();
@@ -790,13 +799,13 @@ impl BuildPickerState {
             }
             KeyCode::Char(' ') => {
                 if self.sel == last {
-                    BuildPickerOutcome::Submit(self.build_request())
+                    self.try_submit()
                 } else {
                     self.toggle_at(self.sel);
                     BuildPickerOutcome::Continue
                 }
             }
-            KeyCode::Enter => BuildPickerOutcome::Submit(self.build_request()),
+            KeyCode::Enter => self.try_submit(),
             _ => BuildPickerOutcome::Continue,
         }
     }
@@ -833,7 +842,7 @@ impl BuildPickerState {
                     if let Some(Some(sel_idx)) = line_to_sel.get(doc_idx).copied() {
                         self.sel = sel_idx;
                         if sel_idx == last {
-                            return BuildPickerOutcome::Submit(self.build_request());
+                            return self.try_submit();
                         }
                         self.toggle_at(sel_idx);
                     }
@@ -1843,5 +1852,59 @@ mod build_picker_tests {
             }
             other => panic!("expected Submit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn empty_provider_selection_blocks_submit_with_clear_note() {
+        let initial = BuildPrefs::default_first_run();
+        let installable = ProviderRegistry::installable_builtins();
+        let mut state = BuildPickerState::new(&initial, &installable, None);
+        for (_, checked) in &mut state.provs {
+            *checked = false;
+        }
+
+        // Enter, Space on Start build, and left-click on Start build all stay open with note.
+        assert_eq!(
+            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            BuildPickerOutcome::Continue
+        );
+        assert_eq!(
+            state.status.as_deref(),
+            Some("pick at least one agent CLI to install")
+        );
+
+        state.status = None;
+        state.sel = state.start_row();
+        assert_eq!(
+            state.handle_key(KeyCode::Char(' '), KeyModifiers::NONE),
+            BuildPickerOutcome::Continue
+        );
+        assert_eq!(
+            state.status.as_deref(),
+            Some("pick at least one agent CLI to install")
+        );
+
+        let buf = render_buffer(&mut state, 80, 18);
+        assert!(buffer_text(&buf).contains("pick at least one agent CLI to install"));
+        let start_y = find_row_containing(&buf, "[ Start build ]").unwrap();
+        state.status = None;
+        let click_start = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: start_y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(state.handle_mouse(click_start), BuildPickerOutcome::Continue);
+        assert_eq!(
+            state.status.as_deref(),
+            Some("pick at least one agent CLI to install")
+        );
+
+        // Re-checking one provider allows submission.
+        state.provs[0].1 = true;
+        assert!(matches!(
+            state.handle_key(KeyCode::Enter, KeyModifiers::NONE),
+            BuildPickerOutcome::Submit(_)
+        ));
     }
 }

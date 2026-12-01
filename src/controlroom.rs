@@ -2419,6 +2419,10 @@ impl BuildModal {
         self.checks.len() + self.rebuilds.len() + self.provs.len()
     }
 
+    fn has_any_provider(&self) -> bool {
+        self.provs.iter().any(|(_, c)| *c)
+    }
+
     /// The persisted prefs the modal currently shows (sanitize keeps the
     /// opencode↔opencode2 invariant even if the lists drift).
     fn prefs_snapshot(&self) -> crate::config::BuildPrefs {
@@ -2670,15 +2674,31 @@ fn build_on_key(b: &mut BuildModal, code: KeyCode, mods: KeyModifiers) -> BuildA
             }
             BuildAction::Continue
         }
-        KeyCode::Enter if mods.contains(KeyModifiers::CONTROL) => BuildAction::Start,
+        KeyCode::Enter if mods.contains(KeyModifiers::CONTROL) => {
+            if !b.has_any_provider() {
+                b.status = Some("pick at least one agent CLI to install".to_string());
+                BuildAction::Continue
+            } else {
+                BuildAction::Start
+            }
+        }
         KeyCode::Enter => {
             if b.sel == last {
-                BuildAction::Start
+                if !b.has_any_provider() {
+                    b.status = Some("pick at least one agent CLI to install".to_string());
+                    BuildAction::Continue
+                } else {
+                    BuildAction::Start
+                }
             } else {
                 BuildAction::Continue
             }
         }
         KeyCode::Char('s') => {
+            if !b.has_any_provider() {
+                b.status = Some("pick at least one agent CLI to install".to_string());
+                return BuildAction::Continue;
+            }
             let prefs = b.prefs_snapshot();
             let res = match &b.save_path_override {
                 None => crate::config::Config::save_build_prefs(&prefs),
@@ -2725,6 +2745,10 @@ fn build_on_mouse(b: &mut BuildModal, m: event::MouseEvent) -> BuildAction {
                 if let Some(Some(sel_idx)) = line_to_sel.get(doc_idx).copied() {
                     b.sel = sel_idx;
                     if sel_idx == last {
+                        if !b.has_any_provider() {
+                            b.status = Some("pick at least one agent CLI to install".to_string());
+                            return BuildAction::Continue;
+                        }
                         return BuildAction::Start;
                     }
                     b.toggle_at(sel_idx);
@@ -5481,7 +5505,7 @@ mod tests {
     #[test]
     fn build_modal_click_outside_closes_the_modal_in_place() {
         let mut st = build_test_state();
-        let mut b = test_build_modal();
+        let b = test_build_modal();
         b.last_modal.set(Rect::new(0, 0, 80, 20));
         st.build = Some(b);
         let flow = handle_build_mouse_input(
@@ -5490,6 +5514,75 @@ mod tests {
         );
         assert!(matches!(flow, Some(Flow::Continue)), "click-outside must NOT leave the TUI");
         assert!(st.build.is_none(), "click outside the box closes the modal");
+    }
+
+    #[test]
+    fn build_modal_rejects_empty_provider_set_on_save_and_start() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut st = build_test_state();
+        let mut b = test_build_modal();
+        let path = temp_prefs_path("empty-provs");
+        std::fs::remove_file(&path).ok();
+        b.save_path_override = Some(path.clone());
+        for (_, checked) in &mut b.provs {
+            *checked = false;
+        }
+        st.build = Some(b);
+
+        // 's' refuses to save empty providers and stays open.
+        let flow_s = handle_build_key_input(&mut st, KeyCode::Char('s'), KeyModifiers::NONE);
+        assert!(matches!(flow_s, Some(Flow::Continue)));
+        assert!(st.build.is_some());
+        assert_eq!(
+            st.build.as_ref().unwrap().status.as_deref(),
+            Some("pick at least one agent CLI to install")
+        );
+        assert!(!path.exists(), "must not persist an empty provider set");
+
+        // Ctrl+Enter refuses to start.
+        st.build.as_mut().unwrap().status = None;
+        let flow_ctrl = handle_build_key_input(&mut st, KeyCode::Enter, KeyModifiers::CONTROL);
+        assert!(matches!(flow_ctrl, Some(Flow::Continue)));
+        assert!(st.build.is_some());
+        assert_eq!(
+            st.build.as_ref().unwrap().status.as_deref(),
+            Some("pick at least one agent CLI to install")
+        );
+        assert!(!path.exists());
+
+        // Enter on [ Start build ] and left-clicking [ Start build ] also refuse.
+        st.build.as_mut().unwrap().status = None;
+        build_on_key(st.build.as_mut().unwrap(), KeyCode::End, KeyModifiers::NONE);
+        let flow_enter = handle_build_key_input(&mut st, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(flow_enter, Some(Flow::Continue)));
+        assert!(st.build.is_some());
+        assert_eq!(
+            st.build.as_ref().unwrap().status.as_deref(),
+            Some("pick at least one agent CLI to install")
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 18)).unwrap();
+        terminal.draw(|f| draw_build(f, f.area(), &st)).unwrap();
+        let list = st.build.as_ref().unwrap().last_list.get();
+        let scroll = st.build.as_ref().unwrap().scroll.get();
+        st.build.as_mut().unwrap().status = None;
+        let flow_click = handle_build_mouse_input(
+            &mut st,
+            build_mouse_event(
+                event::MouseEventKind::Down(event::MouseButton::Left),
+                list.x + 4,
+                list.y + (25 - scroll) as u16,
+            ),
+        );
+        assert!(matches!(flow_click, Some(Flow::Continue)));
+        assert!(st.build.is_some());
+        assert_eq!(
+            st.build.as_ref().unwrap().status.as_deref(),
+            Some("pick at least one agent CLI to install")
+        );
+        assert!(!path.exists());
     }
 
     #[test]
