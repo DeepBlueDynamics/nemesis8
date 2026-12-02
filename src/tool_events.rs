@@ -292,12 +292,12 @@ fn args_of(node: &serde_json::Value) -> String {
 }
 
 /// Tool-call tailer for providers whose transcript is a SHARED sqlite db
-/// (opencode `part`, hermes `messages`) rather than an appendable JSONL file.
-/// Polls by rowid cursor per (db, session), so it only reads NEW rows. Opens
+/// (OpenCode `part` or `session_part`, Hermes `messages`) rather than an appendable JSONL file.
+/// Polls by rowid cursor per (db, table, session), so it only reads NEW rows. Opens
 /// read-only each poll (cheap; sees WAL writes on the real host path).
 #[derive(Default)]
 pub struct SqliteToolTailer {
-    cursors: HashMap<(PathBuf, String), i64>,
+    cursors: HashMap<(PathBuf, &'static str, String), i64>,
 }
 
 /// How many trailing rows to seed on first sight of a session (recent tail,
@@ -326,12 +326,33 @@ impl SqliteToolTailer {
             Ok(c) => c,
             Err(_) => return Vec::new(),
         };
-        let (table, time_col, payload_col) = match reader {
-            "opencode" => ("part", "time_created", "data"),
-            "hermes" => ("messages", "timestamp", "tool_calls"),
+        let tables: &[(&str, &str, &str)] = match reader {
+            "opencode" => &[
+                ("session_part", "time_created", "data"),
+                ("part", "time_created", "data"),
+            ],
+            "hermes" => &[("messages", "timestamp", "tool_calls")],
             _ => return Vec::new(),
         };
-        let key = (db_path.to_path_buf(), session_id.to_string());
+        let mut events = Vec::new();
+        for &columns in tables {
+            if crate::session::sqlite_has_table(&conn, columns.0).unwrap_or(false) {
+                events.extend(self.poll_table(&conn, db_path, reader, session_id, agent_id, columns));
+            }
+        }
+        events
+    }
+
+    fn poll_table(
+        &mut self,
+        conn: &rusqlite::Connection,
+        db_path: &Path,
+        reader: &str,
+        session_id: &str,
+        agent_id: &str,
+        (table, time_col, payload_col): (&'static str, &str, &str),
+    ) -> Vec<serde_json::Value> {
+        let key = (db_path.to_path_buf(), table, session_id.to_string());
         let start = match self.cursors.get(&key).copied() {
             Some(c) => c,
             None => {
@@ -379,12 +400,14 @@ impl SqliteToolTailer {
                 "opencode" => {
                     if let Ok(j) = serde_json::from_str::<serde_json::Value>(&payload) {
                         if j.get("type").and_then(|t| t.as_str()) == Some("tool") {
-                            let name = j.get("tool").and_then(|t| t.as_str()).unwrap_or("tool");
+                            let name = j.get("tool").and_then(|t| t.as_str())
+                                .or_else(|| j.get("name").and_then(|t| t.as_str()))
+                                .unwrap_or("tool");
                             let args = j
                                 .get("state")
                                 .and_then(|s| s.get("input"))
                                 .map(|i| serde_json::to_string(i).unwrap_or_default())
-                                .unwrap_or_default();
+                                .unwrap_or_else(|| args_of(&j));
                             out.push(tool_call_event(agent_id, ts, name, &args));
                         }
                     }
@@ -514,6 +537,40 @@ mod tests {
         assert_eq!(opencode.len(), 1);
         assert_eq!(opencode[0]["ts"], 1789474947_u64);
         assert_eq!(opencode[0]["tool"], "read");
+    }
+
+    #[test]
+    fn sqlite_opencode2_tools_and_legacy_parts_have_independent_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, session_id TEXT,
+                                          time_created INTEGER, data TEXT, PRIMARY KEY(message_id, ordinal));
+               INSERT INTO session_part VALUES ('msg', 0, 'ses', 1789474947917,
+                   '{"type":"tool","name":"glob","state":{"input":{"pattern":"*.rs"}}}');"#,
+        ).unwrap();
+
+        let mut tailer = SqliteToolTailer::new();
+        let fresh = tailer.poll(&path, "opencode", "ses", "agent");
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0]["tool"], "glob");
+        assert_eq!(fresh[0]["args"], r#"{"pattern":"*.rs"}"#);
+        assert_eq!(fresh[0]["ts"], 1789474947_u64);
+
+        conn.execute_batch(
+            r#"CREATE TABLE part (session_id TEXT, time_created INTEGER, data TEXT);
+               INSERT INTO part VALUES ('ses', 1789474947917,
+                   '{"type":"tool","tool":"read","input":{"path":"example"}}');
+               INSERT INTO session_part VALUES ('msg', 1, 'ses', 1789474948917,
+                   '{"type":"tool","name":"write"}');"#,
+        ).unwrap();
+        let upgraded = tailer.poll(&path, "opencode", "ses", "agent");
+        assert_eq!(upgraded.len(), 2);
+        assert_eq!(upgraded[0]["tool"], "write");
+        assert_eq!(upgraded[1]["tool"], "read");
+        assert_eq!(upgraded[1]["args"], r#"{"path":"example"}"#);
+        assert!(tailer.poll(&path, "opencode", "ses", "agent").is_empty());
     }
 
     fn assistant_line(ts: &str, tool: &str, args: &str) -> String {

@@ -2917,6 +2917,35 @@ fn handle_mcp(
 /// then validate the output against the provider's schema expectations. This
 /// is the same lib code the container's nemesis8-entry executes, so a PASS
 /// here means the provider will load the config it gets at launch.
+fn adapt_mcp_tools_for_provider(
+    http_mcp_unsupported: bool,
+    tools: &[String],
+    disabled_builtins: &[String],
+    registry: &nemesis8::mcp_registry::McpRegistry,
+    shim_exists: &dyn Fn(&str) -> bool,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut disabled_p = disabled_builtins.to_vec();
+    if !http_mcp_unsupported {
+        return (tools.to_vec(), disabled_p, Vec::new());
+    }
+    let (mut adapted, mut notes) =
+        nemesis8::config::adapt_tools_http_unsupported(tools, registry, shim_exists);
+    let (def_shims, def_disable, def_notes) =
+        nemesis8::config::default_http_servers_for_stdio_only(registry, &disabled_p, shim_exists);
+    notes.extend(def_notes);
+    for s in def_shims {
+        if !adapted.contains(&s) {
+            adapted.push(s);
+        }
+    }
+    for d in def_disable {
+        if !disabled_p.contains(&d) {
+            disabled_p.push(d);
+        }
+    }
+    (adapted, disabled_p, notes)
+}
+
 fn run_mcp_config_test(workspace: &Path, only: Option<&str>) -> Result<()> {
     use nemesis8::config as cfg;
     let config = nemesis8::config::Config::load_layered(workspace);
@@ -2967,17 +2996,20 @@ fn run_mcp_config_test(workspace: &Path, only: Option<&str>) -> Result<()> {
             continue;
         }
 
-        // Capability adaptation (the antigravity path) — shared lib fn.
-        let (tools_p, notes) = if cd.http_mcp_unsupported {
-            cfg::adapt_tools_http_unsupported(&tools, &registry, &shim_exists)
-        } else {
-            (tools.clone(), Vec::new())
-        };
+        // Capability adaptation (the antigravity path) — shared lib fn, plus
+        // enabled-by-default HTTP server stdio substitution (mirroring entry.rs).
+        let (tools_p, disabled_p, notes) = adapt_mcp_tools_for_provider(
+            cd.http_mcp_unsupported,
+            &tools,
+            &config.disabled_builtins,
+            &registry,
+            &shim_exists,
+        );
 
         // Generation — the exact generators entry uses.
         let content = match cd.format.as_str() {
-            "toml" => cfg::generate_toml_config_provider(&tools_p, "/opt/mcp-venv/bin/python3", &config.disabled_builtins, &cd.mcp_headers_key, cd.mcp_header_env_reference),
-            _ => cfg::generate_json_config_styled_disabled(&tools_p, "/opt/mcp-venv/bin/python3", style, &config.disabled_builtins),
+            "toml" => cfg::generate_toml_config_provider(&tools_p, "/opt/mcp-venv/bin/python3", &disabled_p, &cd.mcp_headers_key, cd.mcp_header_env_reference),
+            _ => cfg::generate_json_config_styled_disabled(&tools_p, "/opt/mcp-venv/bin/python3", style, &disabled_p),
         };
 
         // Hyperia injection under the entry's exact rule: never for
@@ -3027,12 +3059,78 @@ fn list_sessions_annotated(config: &Config) -> Result<Vec<session::SessionInfo>>
 
 /// Build the running-agent list (the picker's attach targets) from labeled
 /// containers, each with its last log line so the picker shows what it was doing.
+async fn fetch_local_gateway_agents(gw_port: u16) -> Vec<nemesis8::registry::AgentRecord> {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(300))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let mut req = client.get(format!("http://127.0.0.1:{gw_port}/agents"));
+    if let Some(tok) = gateway_token(None) {
+        req = req.bearer_auth(tok);
+    }
+    let Ok(resp) = req.send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    resp.json::<Vec<nemesis8::registry::AgentRecord>>()
+        .await
+        .unwrap_or_default()
+}
+
+fn resolve_running_agent_session_id(
+    gw_agents: &[nemesis8::registry::AgentRecord],
+    container_name: &str,
+    labeled_session_id: Option<&str>,
+    provider: &str,
+    workspace: Option<&str>,
+    sessions: &[session::SessionInfo],
+) -> Option<String> {
+    let gw_sid = gw_agents
+        .iter()
+        .find(|a| {
+            a.local_id == container_name
+                || a.container_name.as_deref() == Some(container_name)
+        })
+        .and_then(|a| a.session_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if gw_sid.is_some() {
+        return gw_sid;
+    }
+    if let Some(sid) = labeled_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(sid.to_string());
+    }
+    workspace.and_then(|ws| {
+        sessions
+            .iter()
+            .filter(|s| {
+                s.provider.as_deref() == Some(provider)
+                    && s.workspace.as_deref() == Some(ws)
+            })
+            .max_by(|a, b| a.modified.cmp(&b.modified))
+            .map(|s| s.id.clone())
+    })
+}
+
 async fn gather_running_agents(
     docker: &DockerOps,
     sessions: &[session::SessionInfo],
 ) -> Vec<nemesis8::picker::RunningAgent> {
     let image = docker.image_name().to_string();
     let containers = docker.list_containers(&image).await.unwrap_or_default();
+    let gw_agents = if containers.is_empty() {
+        Vec::new()
+    } else {
+        fetch_local_gateway_agents(docker.gateway_port()).await
+    };
     let mut out = Vec::with_capacity(containers.len());
     for c in &containers {
         let name = c
@@ -3084,18 +3182,21 @@ async fn gather_running_agents(
                 .map(|s| nemesis8::docker::from_docker_path(&s))
         });
         let workspace = labeled_workspace.or(workspace);
-        // Best-effort session id: newest session in the same provider + workspace
-        // (the live one is the most recently modified).
-        let session_id = workspace.as_deref().and_then(|ws| {
-            sessions
-                .iter()
-                .filter(|s| {
-                    s.provider.as_deref() == Some(provider.as_str())
-                        && s.workspace.as_deref() == Some(ws)
-                })
-                .max_by(|a, b| a.modified.cmp(&b.modified))
-                .map(|s| s.id.clone())
-        });
+        let labeled_session_id = c
+            .labels
+            .as_ref()
+            .and_then(|l| l.get(nemesis8::docker::LABEL_SESSION_ID))
+            .map(|s| s.as_str());
+        // Best-effort session id: live gateway AgentRecord first, then container
+        // label, then newest session in the same provider + workspace.
+        let session_id = resolve_running_agent_session_id(
+            &gw_agents,
+            &name,
+            labeled_session_id,
+            &provider,
+            workspace.as_deref(),
+            sessions,
+        );
         out.push(nemesis8::picker::RunningAgent {
             name,
             provider,
@@ -3462,6 +3563,119 @@ fn attach_local(runtime: &str, name: &str) -> Result<i32> {
     }
 }
 
+/// Parse `docker inspect` output (`<labels json>\n<mounts json>`) into `(session_id, workspace)`.
+fn parse_docker_inspect_session_ws(raw: &str) -> (Option<String>, Option<String>) {
+    let mut lines = raw.lines();
+    let labels: Option<std::collections::HashMap<String, String>> = lines
+        .next()
+        .and_then(|l| serde_json::from_str(l.trim()).ok());
+    let sid = labels
+        .as_ref()
+        .and_then(|l| l.get(nemesis8::docker::LABEL_SESSION_ID))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let ws_label = labels
+        .as_ref()
+        .and_then(|l| l.get(nemesis8::docker::LABEL_WORKSPACE))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let ws = ws_label.or_else(|| {
+        let mounts: Vec<serde_json::Value> = lines
+            .next()
+            .and_then(|l| serde_json::from_str(l.trim()).ok())?;
+        mounts
+            .iter()
+            .find(|m| {
+                m.get("Destination")
+                    .and_then(|d| d.as_str())
+                    .is_some_and(|d| d.starts_with("/workspace/"))
+            })
+            .and_then(|m| m.get("Source").and_then(|s| s.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(nemesis8::docker::from_docker_path)
+    });
+    (sid, ws)
+}
+
+async fn fetch_gateway_agent_session_ws(
+    base: &str,
+    token: Option<&str>,
+    name: &str,
+) -> (Option<String>, Option<String>) {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(300))
+        .build()
+    else {
+        return (None, None);
+    };
+    let mut req = client.get(format!("{base}/agents/{name}"));
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let Ok(resp) = req.send().await else {
+        return (None, None);
+    };
+    if !resp.status().is_success() {
+        return (None, None);
+    }
+    let Ok(rec) = resp.json::<nemesis8::registry::AgentRecord>().await else {
+        return (None, None);
+    };
+    let sid = rec
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let ws = rec
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (sid, ws)
+}
+
+fn lookup_attach_session_and_workspace(
+    runtime: &str,
+    name: &str,
+    gw_port: u16,
+) -> (Option<String>, Option<String>) {
+    let base = format!("http://127.0.0.1:{gw_port}");
+    let token = gateway_token(None);
+    let (mut sid, mut ws) = block_on_current(fetch_gateway_agent_session_ws(
+        &base,
+        token.as_deref(),
+        name,
+    ));
+    if sid.is_none() || ws.is_none() {
+        if let Ok(out) = std::process::Command::new(runtime)
+            .args(["inspect", "-f", "{{json .Config.Labels}}\n{{json .Mounts}}", name])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let (insp_sid, insp_ws) = parse_docker_inspect_session_ws(&text);
+                if sid.is_none() {
+                    sid = insp_sid;
+                }
+                if ws.is_none() {
+                    ws = insp_ws;
+                }
+            }
+        }
+    }
+    (sid, ws)
+}
+
+fn emit_attach_session_osc(session_id: &str, workspace: &str) {
+    let seq = nemesis8::docker::format_session_osc(Some(session_id), workspace, "attach");
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+}
+
 /// Attach the terminal to a running container by name (gateway pump, else `docker attach`).
 fn attach_container_by_name(runtime: &str, name: &str) -> Result<()> {
     // The attach step below owns the TTY — the gateway pump restores it via its
@@ -3478,6 +3692,14 @@ fn attach_container_by_name(runtime: &str, name: &str) -> Result<()> {
     // the agent's reply-address file names the pane it's actually visible in
     // (attach-to-running from a fresh pane is a first-class supported flow).
     nemesis8::docker::record_hyperia_host_pane(name);
+
+    // Announce the session on this pane via OSC 777 (`event=attach`) so a host
+    // terminal (Hyperia) binds pane -> session on re-attach too.
+    let (attach_sid, attach_ws) =
+        lookup_attach_session_and_workspace(runtime, name, nemesis8::gateway::DEFAULT_PORT);
+    if let Some(sid) = attach_sid {
+        emit_attach_session_osc(&sid, attach_ws.as_deref().unwrap_or(""));
+    }
 
     // Prefer the gateway PTY pump (fixes the inline-renderer blank-on-re-attach
     // and ConPTY resize that `docker attach` leaves broken on Windows); fall
@@ -4679,47 +4901,109 @@ async fn fetch_local_daemon_models(base_url: &str) -> Option<Vec<String>> {
     Some(res.models.into_iter().map(|m| m.name).collect())
 }
 
+/// Discover a provider's accessible Ollama cloud passthrough models
+/// (authenticated `cloud_catalog_url` + `/api/experimental/model-recommendations`
+/// + `/api/show`-verified bare `:cloud` aliases, or `NEMESIS8_OLLAMA_CLOUD_MODELS` override).
+async fn fetch_cloud_daemon_models_for_provider(
+    spec: &nemesis8::provider_def::ProviderSpec,
+    daemon_base: &str,
+) -> Option<Vec<String>> {
+    let lm = spec.local_models.as_ref()?;
+    if let Some(env_name) = lm.resolved_cloud_models_env() {
+        if let Ok(raw) = std::env::var(env_name) {
+            let parsed = nemesis8::provider_def::parse_cloud_models_env(&raw);
+            if !parsed.is_empty() {
+                return Some(parsed);
+            }
+        }
+    }
+    let models =
+        nemesis8::provider_def::discover_cloud_models_async(spec, Some(daemon_base), true).await?;
+    nemesis8::provider_def::cache_host_cloud_models(spec, daemon_base, &models);
+    Some(models)
+}
+
+/// Merge pulled local daemon models (`(local)` first) with optional cloud
+/// passthrough models (`(cloud)` second, deduplicated against pulled ids).
+fn build_daemon_model_entries(
+    prefix: &str,
+    mut pulled: Vec<String>,
+    cloud: Option<&[String]>,
+) -> Vec<nemesis8::controlroom::ModelEntry> {
+    use nemesis8::controlroom::ModelEntry;
+    pulled.sort();
+    pulled.dedup();
+    let mut out: Vec<ModelEntry> = pulled
+        .iter()
+        .map(|n| ModelEntry {
+            label: format!("{prefix}{n} (local)"),
+            id: format!("{prefix}{n}"),
+        })
+        .collect();
+    if let Some(cloud_ids) = cloud {
+        let mut extra: Vec<&String> = cloud_ids.iter().filter(|id| !pulled.contains(id)).collect();
+        extra.sort();
+        extra.dedup();
+        out.extend(extra.into_iter().map(|c| ModelEntry {
+            label: format!("{prefix}{c} (cloud)"),
+            id: format!("{prefix}{c}"),
+        }));
+    }
+    out
+}
+
 /// Fetch the model catalog for the new-session pulldown, then augment any
 /// provider declaring `local_daemon_env` with its local daemon's downloaded
-/// models — listed FIRST (local-first), prefixed per `local_daemon_model_prefix`
-/// (e.g. opencode → `ollama/<model>`) and labeled "(local)". Data-driven: no
-/// provider names are hardcoded here. Degrades silently if the daemon is down.
+/// models — listed FIRST (`(local)`), followed by any declared Ollama cloud
+/// passthrough models (`(cloud)`), prefixed per `local_daemon_model_prefix`
+/// (e.g. opencode / opencode2 → `ollama/<model>`). Data-driven: no provider
+/// names are hardcoded here. Degrades silently if the daemon is down.
 async fn fetch_model_catalog() -> Option<nemesis8::controlroom::ModelCatalog> {
-    use nemesis8::controlroom::ModelEntry;
     let mut cat = fetch_model_catalog_raw().await.unwrap_or_default();
     let mut has_any = !cat.providers.is_empty();
+    let cloud_off = nemesis8::provider_def::ollama_cloud_disabled();
+    let mut cloud_cache: std::collections::HashMap<(String, String, String, bool), Option<Vec<String>>> =
+        std::collections::HashMap::new();
 
     let registry = nemesis8::provider_registry::ProviderRegistry::load();
     for name in registry.names() {
         let Some(def) = registry.get(name) else { continue };
-        let Some(daemon_env) = &def.provider.model.local_daemon_env else { continue };
-        let default_url = def
-            .provider
-            .model
-            .local_daemon_default_url
-            .as_deref()
-            .unwrap_or("http://localhost:11434");
-        let mut base = std::env::var(daemon_env).unwrap_or_else(|_| default_url.to_string());
-        if !base.starts_with("http://") && !base.starts_with("https://") {
-            base = format!("http://{base}");
+        if def.provider.model.local_daemon_env.is_none() {
+            continue;
         }
+        let base = nemesis8::provider_def::daemon_base_url_for_spec(&def.provider, false);
         let prefix = def.provider.model.local_daemon_model_prefix.clone().unwrap_or_default();
 
-        if let Some(mut names) = fetch_local_daemon_models(&base).await {
-            names.sort();
-            let local: Vec<ModelEntry> = names
-                .into_iter()
-                .map(|n| ModelEntry {
-                    label: format!("{prefix}{n} (local)"),
-                    id: format!("{prefix}{n}"),
+        if let Some(names) = fetch_local_daemon_models(&base).await {
+            let cloud_key = (!cloud_off)
+                .then(|| {
+                    def.provider.local_models.as_ref().and_then(|lm| {
+                        let url = lm.resolved_cloud_catalog_url()?.to_string();
+                        let cap = lm
+                            .resolved_cloud_required_capability()
+                            .unwrap_or("")
+                            .to_string();
+                        Some((url, base.clone(), cap, lm.cloud_include_base_aliases))
+                    })
                 })
-                .collect();
-            if local.is_empty() {
+                .flatten();
+            let cloud_models = if let Some(key) = cloud_key {
+                if !cloud_cache.contains_key(&key) {
+                    let fetched = fetch_cloud_daemon_models_for_provider(&def.provider, &base).await;
+                    cloud_cache.insert(key.clone(), fetched);
+                }
+                cloud_cache.get(&key).and_then(|v| v.as_deref())
+            } else {
+                None
+            };
+
+            let daemon_entries = build_daemon_model_entries(&prefix, names, cloud_models);
+            if daemon_entries.is_empty() {
                 continue;
             }
             let entry = cat.providers.entry(name.to_string()).or_default();
-            // Local first, then any cloud models the endpoint already returned.
-            let mut merged = local;
+            // Local + cloud daemon models first, then any models the server endpoint returned.
+            let mut merged = daemon_entries;
             merged.extend(entry.models.drain(..));
             entry.models = merged;
             entry.ok = true;
@@ -5203,5 +5487,193 @@ mod build_flag_merge_tests {
         let mut p = prefs();
         merge_build_flags(&mut p, false, false, false, false, false, false, Some("claude, opencode2, opencode"));
         assert_eq!(p.providers, vec!["claude".to_string(), "opencode".to_string()], "the list is replaced, then sanitize keeps opencode over opencode2 and sorts");
+    }
+}
+
+#[cfg(test)]
+mod daemon_catalog_entry_tests {
+    use super::build_daemon_model_entries;
+
+    #[test]
+    fn pulled_come_first_then_sorted_deduped_cloud_models() {
+        let pulled = vec!["qwen3.5:4b".to_string(), "gemma4:12b".to_string()];
+        let cloud = vec![
+            "nemotron-3-super:cloud".to_string(),
+            "gemma4:12b".to_string(),
+            "glm-5.3-flash:cloud".to_string(),
+        ];
+        let got = build_daemon_model_entries("ollama/", pulled, Some(&cloud));
+        let labels: Vec<&str> = got.iter().map(|e| e.label.as_str()).collect();
+        let ids: Vec<&str> = got.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "ollama/gemma4:12b (local)",
+                "ollama/qwen3.5:4b (local)",
+                "ollama/glm-5.3-flash:cloud (cloud)",
+                "ollama/nemotron-3-super:cloud (cloud)",
+            ]
+        );
+        assert_eq!(
+            ids,
+            vec![
+                "ollama/gemma4:12b",
+                "ollama/qwen3.5:4b",
+                "ollama/glm-5.3-flash:cloud",
+                "ollama/nemotron-3-super:cloud",
+            ]
+        );
+    }
+
+    #[test]
+    fn zero_pulled_models_still_lists_cloud_passthrough_models() {
+        let cloud = vec!["glm-5.3-flash:cloud".to_string()];
+        let got = build_daemon_model_entries("ollama/", Vec::new(), Some(&cloud));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "ollama/glm-5.3-flash:cloud");
+        assert_eq!(got[0].label, "ollama/glm-5.3-flash:cloud (cloud)");
+    }
+}
+
+#[cfg(test)]
+mod v029_10_slice_tests {
+    use super::{
+        adapt_mcp_tools_for_provider, parse_docker_inspect_session_ws,
+        resolve_running_agent_session_id,
+    };
+    use nemesis8::docker::{LABEL_SESSION_ID, LABEL_WORKSPACE, format_session_osc, from_docker_path};
+    use nemesis8::registry::{AgentRecord, AgentSource, AgentState};
+
+    fn mock_agent(local_id: &str, container_name: Option<&str>, session_id: Option<&str>) -> AgentRecord {
+        AgentRecord {
+            id: format!("local/{local_id}"),
+            host_id: "local".into(),
+            local_id: local_id.into(),
+            provider: Some("claude".into()),
+            workspace: Some("/ws/proj".into()),
+            container_id: None,
+            container_name: container_name.map(str::to_string),
+            state: AgentState::Running,
+            source: AgentSource::Registered,
+            started_at: None,
+            last_seen: None,
+            last_prompt: None,
+            session_id: session_id.map(str::to_string),
+        }
+    }
+
+    fn mock_session(id: &str, provider: &str, workspace: &str, modified: &str) -> super::session::SessionInfo {
+        super::session::SessionInfo {
+            id: id.into(),
+            path: format!("/tmp/{id}.jsonl"),
+            created: None,
+            modified: Some(modified.into()),
+            size_bytes: 0,
+            line_count: 0,
+            workspace: Some(workspace.into()),
+            provider: Some(provider.into()),
+            host: None,
+        }
+    }
+
+    #[test]
+    fn adapt_mcp_tools_for_antigravity_disables_default_http_servers_and_validates() {
+        let def: nemesis8::provider_def::ProviderDef =
+            toml::from_str(include_str!("../providers/antigravity.toml")).unwrap();
+        let cd = &def.provider.config_dir;
+        assert!(cd.http_mcp_unsupported);
+
+        let reg = nemesis8::mcp_registry::McpRegistry::load();
+        let (tools_p, disabled_p, notes) = adapt_mcp_tools_for_provider(
+            cd.http_mcp_unsupported,
+            &[],
+            &[],
+            &reg,
+            &|name| name == "lume-mcp.py",
+        );
+        assert!(disabled_p.iter().any(|d| d == "lume"), "disabled: {disabled_p:?}");
+        assert!(tools_p.iter().any(|t| t == "lume-mcp.py"), "tools: {tools_p:?}");
+        assert!(!notes.is_empty());
+
+        let style = if cd.mcp_http_style.is_empty() {
+            "gemini"
+        } else {
+            cd.mcp_http_style.as_str()
+        };
+        let content = nemesis8::config::generate_json_config_styled_disabled(
+            &tools_p,
+            "/opt/mcp-venv/bin/python3",
+            style,
+            &disabled_p,
+        );
+        let problems = nemesis8::config::validate_provider_config(
+            &cd.format,
+            style,
+            &cd.mcp_key,
+            cd.http_mcp_unsupported,
+            &content,
+        );
+        assert!(problems.is_empty(), "validation problems: {problems:?}");
+    }
+
+    #[test]
+    fn resolve_running_agent_session_id_precedence_and_none_workspace() {
+        let sessions = vec![
+            mock_session("sess-old", "claude", "/ws/proj", "2026-01-01T00:00:00Z"),
+            mock_session("sess-new", "claude", "/ws/proj", "2026-02-01T00:00:00Z"),
+        ];
+
+        // 1. Live gateway AgentRecord wins over container label and disk sessions.
+        let gw = vec![mock_agent("n8-otter", Some("n8-otter"), Some("gw-sid"))];
+        assert_eq!(
+            resolve_running_agent_session_id(&gw, "n8-otter", Some("lbl-sid"), "claude", Some("/ws/proj"), &sessions),
+            Some("gw-sid".into())
+        );
+
+        // 2. Empty/whitespace gateway session_id falls back to LABEL_SESSION_ID even when workspace is None.
+        let gw_blank = vec![mock_agent("other", Some("n8-otter"), Some("   "))];
+        assert_eq!(
+            resolve_running_agent_session_id(&gw_blank, "n8-otter", Some("lbl-sid"), "claude", None, &sessions),
+            Some("lbl-sid".into())
+        );
+
+        // 3. No gateway/label session_id falls back to newest matching provider+workspace session.
+        assert_eq!(
+            resolve_running_agent_session_id(&gw_blank, "n8-otter", Some(""), "claude", Some("/ws/proj"), &sessions),
+            Some("sess-new".into())
+        );
+
+        // 4. Missing workspace + no gateway/label yields None.
+        assert_eq!(
+            resolve_running_agent_session_id(&gw_blank, "n8-otter", None, "claude", None, &sessions),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_docker_inspect_session_ws_and_attach_osc() {
+        let raw_labels = format!(
+            "{{\"{LABEL_SESSION_ID}\":\"sid-123\",\"{LABEL_WORKSPACE}\":\"/home/kord/Code/nemesis8\"}}\n[]"
+        );
+        assert_eq!(
+            parse_docker_inspect_session_ws(&raw_labels),
+            (
+                Some("sid-123".into()),
+                Some("/home/kord/Code/nemesis8".into())
+            )
+        );
+
+        let raw_mounts = format!(
+            "{{\"{LABEL_SESSION_ID}\":\"  \"}}\n[{{\"Destination\":\"/workspace\",\"Source\":\"/host/scratch\"}},{{\"Destination\":\"/workspace/nemesis8\",\"Source\":\"/home/kord/Code/nemesis8\"}}]"
+        );
+        assert_eq!(
+            parse_docker_inspect_session_ws(&raw_mounts),
+            (None, Some(from_docker_path("/home/kord/Code/nemesis8")))
+        );
+
+        assert_eq!(
+            format_session_osc(Some("sid;1\x1b"), "/ws/a;b\x07\n", "attach"),
+            "\x1b]777;n8;session=sid1;workspace=/ws/ab;event=attach\x07"
+        );
     }
 }

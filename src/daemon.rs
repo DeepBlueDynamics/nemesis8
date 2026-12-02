@@ -246,6 +246,7 @@ fn listening_ports_of(pid: u32) -> Vec<u16> {
 }
 
 /// `netstat -ano -p tcp` → local ports of the LISTENING rows owned by `pid`.
+#[cfg_attr(unix, allow(dead_code))]
 fn parse_netstat_ports_of(out: &str, pid: u32) -> Vec<u16> {
     let mut ports: Vec<u16> = out
         .lines()
@@ -355,6 +356,7 @@ fn process_name(pid: u32) -> Option<String> {
 
 /// `netstat -ano -p tcp` → the PID in the LISTENING row for `port`.
 ///   TCP    0.0.0.0:9801    0.0.0.0:0    LISTENING    12688
+#[cfg_attr(unix, allow(dead_code))]
 fn parse_netstat_listener(out: &str, port: u16) -> Option<u32> {
     let suffix = format!(":{port}");
     out.lines().find_map(|l| {
@@ -379,6 +381,7 @@ fn parse_ss_listener(out: &str) -> Option<u32> {
 
 /// `tasklist /FO CSV /NH` → the image name in the first quoted field.
 ///   "n8.exe","12688","Console","1","123,456 K"
+#[cfg_attr(unix, allow(dead_code))]
 fn parse_tasklist_name(out: &str) -> Option<String> {
     let line = out.lines().map(str::trim).find(|l| l.starts_with('"'))?;
     let name = line.trim_start_matches('"').split('"').next()?;

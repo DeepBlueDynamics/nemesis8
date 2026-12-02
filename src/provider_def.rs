@@ -327,6 +327,17 @@ pub struct ModelSpec {
     /// passed as --model (e.g. "ollama/" so opencode gets `ollama/<model>`).
     #[serde(default)]
     pub local_daemon_model_prefix: Option<String>,
+    /// Pass `flag` only for non-interactive (`exec_subcommand`) launches, not
+    /// interactive TUI runs. Needed for CLIs like opencode 2.x whose default
+    /// TUI command rejects `--model` (`opencode2 run` still accepts it).
+    #[serde(default)]
+    pub exec_only_flag: bool,
+    /// Dotted key in the provider's generated config file (e.g. `"model"` in
+    /// `opencode.json`) where `entry.rs` writes the resolved launch model — and
+    /// clears it when no model is resolved so `"default (provider chooses)"`
+    /// never inherits a prior explicit `-m` pick.
+    #[serde(default)]
+    pub config_key: Option<String>,
 }
 
 impl Default for ModelSpec {
@@ -338,6 +349,8 @@ impl Default for ModelSpec {
             local_daemon_env: None,
             local_daemon_default_url: None,
             local_daemon_model_prefix: None,
+            exec_only_flag: false,
+            config_key: None,
         }
     }
 }
@@ -351,7 +364,7 @@ fn default_model_env() -> String {
 /// provider wrapper all come from the provider TOML — entry.rs names no
 /// provider. opencode (map shape, main config file) and pi (array shape, a
 /// separate models.json, compat flags) differ ONLY in these fields.
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LocalModelsSpec {
     /// File (relative to config_dir.path) to write into. Empty = the provider's
     /// main config file (config_dir.filename).
@@ -384,12 +397,799 @@ pub struct LocalModelsSpec {
     /// NEMESIS8_OLLAMA_CLOUD=0 turns it off at runtime.
     #[serde(default)]
     pub cloud_catalog_url: Option<String>,
+    /// Relative path under host `$HOME` to an unencrypted OpenSSH Ed25519 key
+    /// for signing requests to `cloud_catalog_url` (defaults to `.ollama/id_ed25519`
+    /// when `cloud_catalog_url` targets `ollama.com`). Empty string disables.
+    #[serde(default)]
+    pub cloud_auth_key_path: Option<String>,
+    /// Env / secret var name carrying a cloud Bearer API key (defaults to
+    /// `OLLAMA_API_KEY` when `cloud_catalog_url` targets `ollama.com`).
+    #[serde(default)]
+    pub cloud_api_key_env: Option<String>,
+    /// Local-daemon path returning signed cloud recommendations (defaults to
+    /// `/api/experimental/model-recommendations` for `ollama.com`).
+    #[serde(default)]
+    pub cloud_recommendations_path: Option<String>,
+    /// Required capability when filtering catalog/show entries that report a
+    /// non-empty `capabilities` array (defaults to `completion` for `ollama.com`).
+    #[serde(default)]
+    pub cloud_required_capability: Option<String>,
+    /// For tagged raw catalog entries `<base>:<tag>`, probe `<base>:cloud`
+    /// against `<daemon>/api/show` and include when `200 OK` + capability-valid.
+    #[serde(default = "default_true")]
+    pub cloud_include_base_aliases: bool,
+    /// Env var used to hand resolved cloud model ids from host to container
+    /// without exposing the host private key (defaults to
+    /// `NEMESIS8_OLLAMA_CLOUD_MODELS` when `cloud_catalog_url` is set).
+    #[serde(default)]
+    pub cloud_models_env: Option<String>,
+}
+
+impl Default for LocalModelsSpec {
+    fn default() -> Self {
+        Self {
+            file: None,
+            models_key: String::new(),
+            shape: default_models_shape(),
+            wrapper: None,
+            tool_support_from_capabilities: false,
+            cloud_catalog_url: None,
+            cloud_auth_key_path: None,
+            cloud_api_key_env: None,
+            cloud_recommendations_path: None,
+            cloud_required_capability: None,
+            cloud_include_base_aliases: true,
+            cloud_models_env: None,
+        }
+    }
+}
+
+fn opt_or_default<'a>(field: &'a Option<String>, use_default: bool, default: &'static str) -> Option<&'a str> {
+    match field.as_deref().map(str::trim) {
+        Some("") => None,
+        Some(v) => Some(v),
+        None => use_default.then_some(default),
+    }
+}
+
+impl LocalModelsSpec {
+    pub fn resolved_cloud_catalog_url(&self) -> Option<&str> {
+        self.cloud_catalog_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+    }
+
+    fn is_ollama_cloud(&self) -> bool {
+        self.resolved_cloud_catalog_url()
+            .is_some_and(|u| u.to_ascii_lowercase().contains("ollama.com"))
+    }
+
+    pub fn resolved_cloud_auth_key_path(&self) -> Option<&str> {
+        opt_or_default(&self.cloud_auth_key_path, self.is_ollama_cloud(), ".ollama/id_ed25519")
+    }
+
+    pub fn resolved_cloud_api_key_env(&self) -> Option<&str> {
+        opt_or_default(&self.cloud_api_key_env, self.is_ollama_cloud(), "OLLAMA_API_KEY")
+    }
+
+    pub fn resolved_cloud_recommendations_path(&self) -> Option<&str> {
+        opt_or_default(
+            &self.cloud_recommendations_path,
+            self.is_ollama_cloud(),
+            "/api/experimental/model-recommendations",
+        )
+    }
+
+    pub fn resolved_cloud_required_capability(&self) -> Option<&str> {
+        opt_or_default(&self.cloud_required_capability, self.is_ollama_cloud(), "completion")
+    }
+
+    pub fn resolved_cloud_models_env(&self) -> Option<&str> {
+        opt_or_default(
+            &self.cloud_models_env,
+            self.resolved_cloud_catalog_url().is_some(),
+            "NEMESIS8_OLLAMA_CLOUD_MODELS",
+        )
+    }
 }
 
 fn default_models_shape() -> String {
     "map".to_string()
 }
 
+fn has_explicit_tag(name: &str) -> bool {
+    let last_slash = name.rfind('/');
+    let last_colon = name.rfind(':');
+    match (last_colon, last_slash) {
+        (Some(c), None) => c > 0,
+        (Some(c), Some(s)) => c > s,
+        _ => false,
+    }
+}
+
+fn is_explicit_cloud_id(name: &str) -> bool {
+    name.ends_with(":cloud") || (has_explicit_tag(name) && name.ends_with("-cloud"))
+}
+
+/// The local daemon id of an Ollama cloud catalog entry. The public catalog
+/// lists `glm-5.2` and `deepseek-v4-pro:0813`; the local daemon serves them as
+/// `glm-5.2:cloud` and `deepseek-v4-pro:0813-cloud`.
+pub fn cloud_model_id(catalog_name: &str) -> String {
+    let trimmed = catalog_name.trim();
+    if is_explicit_cloud_id(trimmed) {
+        trimmed.to_string()
+    } else if has_explicit_tag(trimmed) {
+        format!("{trimmed}-cloud")
+    } else {
+        format!("{trimmed}:cloud")
+    }
+}
+
+/// For a tagged raw catalog entry (`gemma4:31b`), return its bare `:cloud`
+/// alias (`gemma4:cloud`). Untagged or already-`:cloud`/`-cloud` entries return `None`.
+pub fn bare_cloud_alias(catalog_name: &str) -> Option<String> {
+    let trimmed = catalog_name.trim();
+    if trimmed.is_empty() || is_explicit_cloud_id(trimmed) || !has_explicit_tag(trimmed) {
+        return None;
+    }
+    let idx = trimmed.rfind(':')?;
+    let base = trimmed[..idx].trim();
+    (!base.is_empty()).then(|| format!("{base}:cloud"))
+}
+
+fn entry_matches_capability(entry: &serde_json::Value, required_capability: Option<&str>) -> bool {
+    let Some(req) = required_capability.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(caps) = entry.get("capabilities").and_then(|c| c.as_array()) else {
+        return true;
+    };
+    if caps.is_empty() {
+        return true;
+    }
+    caps.iter()
+        .any(|c| c.as_str().is_some_and(|s| s.eq_ignore_ascii_case(req)))
+}
+
+fn push_unique_str(out: &mut Vec<String>, val: String) {
+    if !val.is_empty() && !out.contains(&val) {
+        out.push(val);
+    }
+}
+
+/// Parsed cloud catalog with mapped local daemon ids and candidate bare
+/// `<base>:cloud` aliases to verify against `/api/show`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedCloudCatalog {
+    pub models: Vec<String>,
+    pub bare_alias_candidates: Vec<String>,
+}
+
+/// Parse an Ollama cloud catalog (`{"models":[{"name":..}]}` or `"model"`) with
+/// optional capability filtering and bare-alias extraction.
+pub fn parse_cloud_catalog_with_options(
+    body: &str,
+    required_capability: Option<&str>,
+    include_base_aliases: bool,
+) -> Option<ParsedCloudCatalog> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let arr = v.get("models")?.as_array()?;
+    let mut models = Vec::new();
+    let mut raw_candidates = Vec::new();
+    for m in arr {
+        let Some(raw) = m
+            .get("name")
+            .or_else(|| m.get("model"))
+            .and_then(|n| n.as_str())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        else {
+            continue;
+        };
+        if !entry_matches_capability(m, required_capability) {
+            continue;
+        }
+        push_unique_str(&mut models, cloud_model_id(raw));
+        if include_base_aliases {
+            if let Some(alias) = bare_cloud_alias(raw) {
+                push_unique_str(&mut raw_candidates, alias);
+            }
+        }
+    }
+    let bare_alias_candidates = raw_candidates
+        .into_iter()
+        .filter(|a| !models.contains(a))
+        .collect();
+    Some(ParsedCloudCatalog {
+        models,
+        bare_alias_candidates,
+    })
+}
+
+/// Parse an Ollama cloud catalog (`{"models":[{"name":..}]}`) into local
+/// `:cloud` / `-cloud` daemon ids.
+pub fn parse_cloud_catalog(body: &str) -> Option<Vec<String>> {
+    parse_cloud_catalog_with_options(body, None, false).map(|p| p.models)
+}
+
+/// Parse cloud model ids from `/api/experimental/model-recommendations`.
+pub fn parse_cloud_recommendations(body: &str, required_capability: Option<&str>) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(arr) = v.get("recommendations").and_then(|r| r.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if !entry_matches_capability(item, required_capability) {
+            continue;
+        }
+        if let Some(model) = item
+            .get("model")
+            .and_then(|m| m.as_str())
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && is_explicit_cloud_id(m))
+        {
+            push_unique_str(&mut out, model.to_string());
+        }
+    }
+    out
+}
+
+/// Check whether a `200 OK` `/api/show` JSON response satisfies `required_capability`
+/// when it includes a non-empty `capabilities` array.
+pub fn show_response_allows_cloud_model(body: &str, required_capability: Option<&str>) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    entry_matches_capability(&v, required_capability)
+}
+
+/// Parse comma-separated `NEMESIS8_OLLAMA_CLOUD_MODELS` ids, preserving order and deduping.
+pub fn parse_cloud_models_env(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            push_unique_str(&mut out, trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn read_ssh_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
+    let end = pos.checked_add(4)?;
+    let bytes: [u8; 4] = buf.get(*pos..end)?.try_into().ok()?;
+    *pos = end;
+    Some(u32::from_be_bytes(bytes))
+}
+
+fn read_ssh_bytes<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len = read_ssh_u32(buf, pos)? as usize;
+    let end = pos.checked_add(len)?;
+    let slice = buf.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+/// Parse an unencrypted OpenSSH Ed25519 private key (`-----BEGIN OPENSSH PRIVATE KEY-----`)
+/// into `(SigningKey, [u8; 32] public_key)`. Returns `None` for encrypted/non-Ed25519/malformed keys.
+pub fn parse_openssh_ed25519_private_key(pem: &str) -> Option<(ed25519_dalek::SigningKey, [u8; 32])> {
+    use base64::Engine as _;
+    const BEGIN: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
+    const END: &str = "-----END OPENSSH PRIVATE KEY-----";
+    const MAGIC: &[u8] = b"openssh-key-v1\0";
+
+    let start = pem.find(BEGIN)? + BEGIN.len();
+    let rest = &pem[start..];
+    let end = rest.find(END)?;
+    let b64: String = rest[..end].chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let raw = base64::engine::general_purpose::STANDARD.decode(&b64).ok()?;
+    if !raw.starts_with(MAGIC) {
+        return None;
+    }
+
+    let mut pos = MAGIC.len();
+    let cipher = read_ssh_bytes(&raw, &mut pos)?;
+    let kdf = read_ssh_bytes(&raw, &mut pos)?;
+    let _kdf_opts = read_ssh_bytes(&raw, &mut pos)?;
+    if cipher != b"none" || kdf != b"none" {
+        return None;
+    }
+    let nkeys = read_ssh_u32(&raw, &mut pos)?;
+    if nkeys == 0 {
+        return None;
+    }
+    for _ in 0..nkeys {
+        let _ = read_ssh_bytes(&raw, &mut pos)?;
+    }
+    let priv_blob = read_ssh_bytes(&raw, &mut pos)?;
+
+    let mut p = 0usize;
+    let check1 = read_ssh_u32(priv_blob, &mut p)?;
+    let check2 = read_ssh_u32(priv_blob, &mut p)?;
+    if check1 != check2 {
+        return None;
+    }
+    let keytype = read_ssh_bytes(priv_blob, &mut p)?;
+    if keytype != b"ssh-ed25519" {
+        return None;
+    }
+    let pub_bytes = read_ssh_bytes(priv_blob, &mut p)?;
+    let priv_bytes = read_ssh_bytes(priv_blob, &mut p)?;
+    let pubkey: [u8; 32] = pub_bytes.try_into().ok()?;
+    if priv_bytes.len() != 64 {
+        return None;
+    }
+    let seed: [u8; 32] = priv_bytes[..32].try_into().ok()?;
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    if signing_key.verifying_key().as_bytes() != &pubkey {
+        return None;
+    }
+    Some((signing_key, pubkey))
+}
+
+/// Encode a 32-byte Ed25519 public key into OpenSSH wire format (`51` bytes).
+pub fn ssh_ed25519_wire_pubkey(pubkey: &[u8; 32]) -> Vec<u8> {
+    const ALGO: &[u8] = b"ssh-ed25519";
+    let mut out = Vec::with_capacity(4 + ALGO.len() + 4 + 32);
+    out.extend_from_slice(&(ALGO.len() as u32).to_be_bytes());
+    out.extend_from_slice(ALGO);
+    out.extend_from_slice(&(32u32).to_be_bytes());
+    out.extend_from_slice(pubkey);
+    out
+}
+
+/// Sign an Ollama cloud `GET` request matching `auth/auth.go` + `server/cloud_proxy.go`:
+/// appends/sets `ts=<unix_secs>` on `url`, signs `"GET,<path_and_query>"`, and returns
+/// `(signed_url, "<pub_b64>:<sig_b64>")` (no `Bearer ` prefix).
+pub fn sign_ollama_cloud_get(url: &str, pem: &str, unix_secs: u64) -> Option<(String, String)> {
+    use base64::Engine as _;
+    use ed25519_dalek::Signer as _;
+
+    let (signing_key, pubkey) = parse_openssh_ed25519_private_key(pem)?;
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| k != "ts")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in kept {
+            qp.append_pair(&k, &v);
+        }
+        qp.append_pair("ts", &unix_secs.to_string());
+    }
+    let path_and_query = match parsed.query() {
+        Some(q) => format!("{}?{}", parsed.path(), q),
+        None => parsed.path().to_string(),
+    };
+    let challenge = format!("GET,{path_and_query}");
+    let sig = signing_key.sign(challenge.as_bytes());
+    let pub_b64 = base64::engine::general_purpose::STANDARD.encode(ssh_ed25519_wire_pubkey(&pubkey));
+    let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+    Some((parsed.to_string(), format!("{pub_b64}:{sig_b64}")))
+}
+
+/// Resolve a provider's local daemon base URL (no trailing slash).
+/// `prefer_env_override` should be `true` inside `entry.rs` (where container
+/// `env_overrides` like `host.docker.internal` haven't been applied to the env yet)
+/// and `false` on the host (where `OLLAMA_HOST` / `localhost:11434` applies).
+pub fn daemon_base_url_for_spec(spec: &ProviderSpec, prefer_env_override: bool) -> String {
+    let default_url = spec
+        .model
+        .local_daemon_default_url
+        .as_deref()
+        .unwrap_or("http://localhost:11434");
+    let mut base = spec
+        .model
+        .local_daemon_env
+        .as_deref()
+        .and_then(|e| {
+            if prefer_env_override {
+                spec.env_overrides
+                    .get(e)
+                    .cloned()
+                    .or_else(|| std::env::var(e).ok())
+            } else {
+                std::env::var(e).ok()
+            }
+        })
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| default_url.to_string());
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        base = format!("http://{base}");
+    }
+    base.trim_end_matches('/').to_string()
+}
+
+enum CloudCatalogAuth {
+    Bearer(String),
+    SshKeyPem(String),
+    None,
+}
+
+fn resolve_cloud_catalog_auth(lm: &LocalModelsSpec, allow_host_key: bool) -> CloudCatalogAuth {
+    if let Some(env_name) = lm.resolved_cloud_api_key_env() {
+        let secret = if allow_host_key {
+            crate::secrets::get(env_name).ok().flatten()
+        } else {
+            None
+        };
+        if let Some(key) = secret
+            .or_else(|| std::env::var(env_name).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return CloudCatalogAuth::Bearer(key);
+        }
+    }
+    if allow_host_key {
+        if let Some(rel) = lm.resolved_cloud_auth_key_path() {
+            let candidate = if std::path::Path::new(rel).is_absolute() {
+                Some(std::path::PathBuf::from(rel))
+            } else {
+                dirs::home_dir().map(|h| h.join(rel))
+            };
+            if let Some(path) = candidate {
+                if let Ok(pem) = std::fs::read_to_string(path) {
+                    if parse_openssh_ed25519_private_key(&pem).is_some() {
+                        return CloudCatalogAuth::SshKeyPem(pem);
+                    }
+                }
+            }
+        }
+    }
+    CloudCatalogAuth::None
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn join_daemon_path(base: &str, path: &str) -> String {
+    format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
+}
+
+/// Async Ollama cloud discovery used by the host (`main.rs`):
+/// 1. Authenticated `GET cloud_catalog_url` (`Bearer` or OpenSSH Ed25519 signature),
+///    falling back to unauthenticated `GET cloud_catalog_url`.
+/// 2. Union `:cloud` / `-cloud` models from `<daemon_base><cloud_recommendations_path>`.
+/// 3. Concurrently verify `<base>:cloud` aliases for tagged entries via `POST <daemon_base>/api/show`.
+pub async fn discover_cloud_models_async(
+    spec: &ProviderSpec,
+    daemon_base_url: Option<&str>,
+    allow_host_key: bool,
+) -> Option<Vec<String>> {
+    let lm = spec.local_models.as_ref()?;
+    let catalog_url = lm.resolved_cloud_catalog_url()?;
+    let req_cap = lm.resolved_cloud_required_capability();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+        .ok()?;
+
+    let auth = resolve_cloud_catalog_auth(lm, allow_host_key);
+    let mut parsed: Option<ParsedCloudCatalog> = match &auth {
+        CloudCatalogAuth::Bearer(key) => {
+            if let Ok(resp) = client.get(catalog_url).bearer_auth(key).send().await {
+                if resp.status().is_success() {
+                    resp.text()
+                        .await
+                        .ok()
+                        .and_then(|b| parse_cloud_catalog_with_options(&b, req_cap, lm.cloud_include_base_aliases))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        CloudCatalogAuth::SshKeyPem(pem) => {
+            if let Some((signed_url, auth_hdr)) =
+                sign_ollama_cloud_get(catalog_url, pem, current_unix_secs())
+            {
+                if let Ok(resp) = client
+                    .get(&signed_url)
+                    .header(reqwest::header::AUTHORIZATION, auth_hdr)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        resp.text().await.ok().and_then(|b| {
+                            parse_cloud_catalog_with_options(&b, req_cap, lm.cloud_include_base_aliases)
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        CloudCatalogAuth::None => None,
+    };
+
+    if parsed.is_none() {
+        if let Ok(resp) = client.get(catalog_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    parsed = parse_cloud_catalog_with_options(
+                        &body,
+                        req_cap,
+                        lm.cloud_include_base_aliases,
+                    );
+                }
+            }
+        }
+    }
+
+    let catalog_ok = parsed.is_some();
+    let mut models = Vec::new();
+    let mut candidates = Vec::new();
+    if let Some(p) = parsed {
+        models = p.models;
+        candidates = p.bare_alias_candidates;
+    }
+
+    if let (Some(base), Some(rec_path)) = (daemon_base_url, lm.resolved_cloud_recommendations_path()) {
+        let rec_url = join_daemon_path(base, rec_path);
+        if let Ok(resp) = client.get(&rec_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    for id in parse_cloud_recommendations(&body, req_cap) {
+                        push_unique_str(&mut models, id);
+                    }
+                }
+            }
+        }
+    }
+
+    candidates.retain(|c| !models.contains(c));
+    if lm.cloud_include_base_aliases && !candidates.is_empty() {
+        if let Some(base) = daemon_base_url {
+            let show_url = join_daemon_path(base, "/api/show");
+            let probe_client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+                .unwrap_or_else(|_| client.clone());
+            let checks = candidates.into_iter().map(|cand| {
+                let c = probe_client.clone();
+                let u = show_url.clone();
+                async move {
+                    let resp = c
+                        .post(&u)
+                        .json(&serde_json::json!({ "model": cand }))
+                        .send()
+                        .await
+                        .ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    let body = resp.text().await.ok()?;
+                    show_response_allows_cloud_model(&body, req_cap).then_some(cand)
+                }
+            });
+            for found in futures_util::future::join_all(checks).await.into_iter().flatten() {
+                push_unique_str(&mut models, found);
+            }
+        }
+    }
+
+    if catalog_ok || !models.is_empty() {
+        Some(models)
+    } else {
+        None
+    }
+}
+
+/// Blocking Ollama cloud discovery used by `entry.rs` (and host launch fallback thread).
+pub fn discover_cloud_models_blocking(
+    spec: &ProviderSpec,
+    daemon_base_url: Option<&str>,
+    allow_host_key: bool,
+) -> Option<Vec<String>> {
+    let lm = spec.local_models.as_ref()?;
+    let catalog_url = lm.resolved_cloud_catalog_url()?;
+    let req_cap = lm.resolved_cloud_required_capability();
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+        .ok()?;
+
+    let auth = resolve_cloud_catalog_auth(lm, allow_host_key);
+    let mut parsed: Option<ParsedCloudCatalog> = match &auth {
+        CloudCatalogAuth::Bearer(key) => client
+            .get(catalog_url)
+            .bearer_auth(key)
+            .send()
+            .ok()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.text().ok())
+            .and_then(|b| parse_cloud_catalog_with_options(&b, req_cap, lm.cloud_include_base_aliases)),
+        CloudCatalogAuth::SshKeyPem(pem) => {
+            sign_ollama_cloud_get(catalog_url, pem, current_unix_secs()).and_then(|(url, hdr)| {
+                client
+                    .get(&url)
+                    .header(reqwest::header::AUTHORIZATION, hdr)
+                    .send()
+                    .ok()
+                    .filter(|r| r.status().is_success())
+                    .and_then(|r| r.text().ok())
+                    .and_then(|b| {
+                        parse_cloud_catalog_with_options(&b, req_cap, lm.cloud_include_base_aliases)
+                    })
+            })
+        }
+        CloudCatalogAuth::None => None,
+    };
+
+    if parsed.is_none() {
+        parsed = client
+            .get(catalog_url)
+            .send()
+            .ok()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.text().ok())
+            .and_then(|b| parse_cloud_catalog_with_options(&b, req_cap, lm.cloud_include_base_aliases));
+    }
+
+    let catalog_ok = parsed.is_some();
+    let mut models = Vec::new();
+    let mut candidates = Vec::new();
+    if let Some(p) = parsed {
+        models = p.models;
+        candidates = p.bare_alias_candidates;
+    }
+
+    if let (Some(base), Some(rec_path)) = (daemon_base_url, lm.resolved_cloud_recommendations_path()) {
+        let rec_url = join_daemon_path(base, rec_path);
+        if let Some(body) = client
+            .get(&rec_url)
+            .send()
+            .ok()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.text().ok())
+        {
+            for id in parse_cloud_recommendations(&body, req_cap) {
+                push_unique_str(&mut models, id);
+            }
+        }
+    }
+
+    candidates.retain(|c| !models.contains(c));
+    if lm.cloud_include_base_aliases && !candidates.is_empty() {
+        if let Some(base) = daemon_base_url {
+            let show_url = join_daemon_path(base, "/api/show");
+            let probe_client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+                .unwrap_or_else(|_| client.clone());
+            let verified: Vec<Option<String>> = std::thread::scope(|s| {
+                let handles: Vec<_> = candidates
+                    .iter()
+                    .map(|cand| {
+                        let c = &probe_client;
+                        let u = &show_url;
+                        s.spawn(move || {
+                            let resp = c
+                                .post(u)
+                                .json(&serde_json::json!({ "model": cand }))
+                                .send()
+                                .ok()?;
+                            if !resp.status().is_success() {
+                                return None;
+                            }
+                            let body = resp.text().ok()?;
+                            show_response_allows_cloud_model(&body, req_cap).then(|| cand.clone())
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+            });
+            for found in verified.into_iter().flatten() {
+                push_unique_str(&mut models, found);
+            }
+        }
+    }
+
+    if catalog_ok || !models.is_empty() {
+        Some(models)
+    } else {
+        None
+    }
+}
+
+type HostCloudCacheKey = (String, String, String, bool);
+
+#[derive(Clone)]
+struct HostCloudCacheEntry {
+    fetched_at: std::time::Instant,
+    models: Vec<String>,
+}
+
+static HOST_CLOUD_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<HostCloudCacheKey, HostCloudCacheEntry>>,
+> = std::sync::OnceLock::new();
+
+fn host_cloud_cache(
+) -> &'static std::sync::Mutex<HashMap<HostCloudCacheKey, HostCloudCacheEntry>> {
+    HOST_CLOUD_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn host_cloud_cache_key(spec: &ProviderSpec, daemon_base: &str) -> Option<HostCloudCacheKey> {
+    let lm = spec.local_models.as_ref()?;
+    let url = lm.resolved_cloud_catalog_url()?.to_string();
+    let cap = lm.resolved_cloud_required_capability().unwrap_or("").to_string();
+    Some((
+        url,
+        daemon_base.trim_end_matches('/').to_string(),
+        cap,
+        lm.cloud_include_base_aliases,
+    ))
+}
+
+/// Record host-discovered cloud models in the short-lived process cache so a
+/// subsequent container launch avoids a redundant fetch.
+pub fn cache_host_cloud_models(spec: &ProviderSpec, daemon_base: &str, models: &[String]) {
+    let Some(key) = host_cloud_cache_key(spec, daemon_base) else {
+        return;
+    };
+    if let Ok(mut guard) = host_cloud_cache().lock() {
+        guard.insert(
+            key,
+            HostCloudCacheEntry {
+                fetched_at: std::time::Instant::now(),
+                models: models.to_vec(),
+            },
+        );
+    }
+}
+
+/// Resolve host cloud models for container launch (`docker.rs::build_env`),
+/// reusing a fresh (<60s) cached fetch or running blocking discovery off any
+/// Tokio runtime thread so `reqwest::blocking` never panics.
+pub fn resolve_host_cloud_models_for_launch(
+    spec: &ProviderSpec,
+    daemon_base: &str,
+) -> Option<Vec<String>> {
+    let key = host_cloud_cache_key(spec, daemon_base)?;
+    if let Ok(guard) = host_cloud_cache().lock() {
+        if let Some(entry) = guard.get(&key) {
+            if entry.fetched_at.elapsed() < std::time::Duration::from_secs(60) {
+                return Some(entry.models.clone());
+            }
+        }
+    }
+
+    let norm_base = daemon_base.trim_end_matches('/').to_string();
+    let spec_owned = spec.clone();
+    let discovered = if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(move || {
+            discover_cloud_models_blocking(&spec_owned, Some(&norm_base), true)
+        })
+        .join()
+        .ok()
+        .flatten()
+    } else {
+        discover_cloud_models_blocking(&spec_owned, Some(&norm_base), true)
+    }?;
+    cache_host_cloud_models(spec, daemon_base, &discovered);
+    Some(discovered)
+}
+/// Whether runtime env `NEMESIS8_OLLAMA_CLOUD=0` disables cloud catalog fetches.
+pub fn ollama_cloud_disabled() -> bool {
+    std::env::var("NEMESIS8_OLLAMA_CLOUD").is_ok_and(|v| v.trim() == "0")
+}
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ApiKeySpec {
     #[serde(default)]
@@ -601,4 +1401,450 @@ impl Default for InstallSpec {
 }
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod cloud_discovery_tests {
+    use super::*;
+    use base64::Engine as _;
+    use ed25519_dalek::{Signature, VerifyingKey};
+    use std::collections::HashMap;
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    fn push_ssh_bytes(buf: &mut Vec<u8>, data: &[u8]) {
+        buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        buf.extend_from_slice(data);
+    }
+
+    fn build_openssh_ed25519_pem(seed: [u8; 32], comment: &str) -> String {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pubkey = signing_key.verifying_key().to_bytes();
+        let pub_blob = ssh_ed25519_wire_pubkey(&pubkey);
+
+        let mut priv_section = Vec::new();
+        priv_section.extend_from_slice(&0x11223344u32.to_be_bytes());
+        priv_section.extend_from_slice(&0x11223344u32.to_be_bytes());
+        push_ssh_bytes(&mut priv_section, b"ssh-ed25519");
+        push_ssh_bytes(&mut priv_section, &pubkey);
+        let mut priv64 = Vec::with_capacity(64);
+        priv64.extend_from_slice(&seed);
+        priv64.extend_from_slice(&pubkey);
+        push_ssh_bytes(&mut priv_section, &priv64);
+        push_ssh_bytes(&mut priv_section, comment.as_bytes());
+        let mut pad = 1u8;
+        while priv_section.len() % 8 != 0 {
+            priv_section.push(pad);
+            pad = pad.wrapping_add(1);
+        }
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"openssh-key-v1\0");
+        push_ssh_bytes(&mut raw, b"none");
+        push_ssh_bytes(&mut raw, b"none");
+        push_ssh_bytes(&mut raw, b"");
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        push_ssh_bytes(&mut raw, &pub_blob);
+        push_ssh_bytes(&mut raw, &priv_section);
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let mut pem = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        for chunk in b64.as_bytes().chunks(70) {
+            pem.push_str(std::str::from_utf8(chunk).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+        pem
+    }
+
+    fn verify_ollama_auth_header(
+        auth_hdr: &str,
+        method: &str,
+        path_and_query: &str,
+        expected_pubkey: &[u8; 32],
+    ) -> bool {
+        if auth_hdr.starts_with("Bearer ") {
+            return false;
+        }
+        let Some((pub_b64, sig_b64)) = auth_hdr.split_once(':') else {
+            return false;
+        };
+        let Ok(pub_wire) = base64::engine::general_purpose::STANDARD.decode(pub_b64) else {
+            return false;
+        };
+        if pub_wire != ssh_ed25519_wire_pubkey(expected_pubkey) {
+            return false;
+        }
+        let Ok(sig_bytes) = base64::engine::general_purpose::STANDARD.decode(sig_b64) else {
+            return false;
+        };
+        let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+            return false;
+        };
+        let sig = Signature::from_bytes(&sig_arr);
+        let Ok(vk) = VerifyingKey::from_bytes(expected_pubkey) else {
+            return false;
+        };
+        let challenge = format!("{method},{path_and_query}");
+        vk.verify_strict(challenge.as_bytes(), &sig).is_ok()
+    }
+
+    struct MockServer {
+        base_url: String,
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn read_http_request(
+        stream: &mut TcpStream,
+    ) -> Option<(String, String, HashMap<String, String>, String)> {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = head.split("\r\n");
+        let req_line = lines.next()?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+        let mut headers = HashMap::new();
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vt = v.trim().to_string();
+                if kl == "content-length" {
+                    content_len = vt.parse::<usize>().unwrap_or(0);
+                }
+                headers.insert(kl, vt);
+            }
+        }
+        let body_start = header_end + 4;
+        while buf.len() < body_start + content_len {
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = String::from_utf8_lossy(
+            &buf[body_start..buf.len().min(body_start + content_len)],
+        )
+        .to_string();
+        Some((method, path, headers, body))
+    }
+
+    fn spawn_mock_http<F>(handler: F) -> MockServer
+    where
+        F: Fn(&str, &str, &HashMap<String, String>, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut s) = stream else { break };
+                if let Some((method, path, headers, body)) = read_http_request(&mut s) {
+                    let (status, resp_body) = handler(&method, &path, &headers, &body);
+                    let reason = match status {
+                        200 => "OK",
+                        401 => "Unauthorized",
+                        _ => "Not Found",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
+            }
+        });
+        MockServer {
+            base_url: format!("http://{addr}"),
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn spec_with_local_models(lm: LocalModelsSpec) -> ProviderSpec {
+        let mut def: ProviderDef =
+            toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+        def.provider.local_models = Some(lm);
+        def.provider
+    }
+
+    #[test]
+    fn openssh_ed25519_key_and_cloud_signature_roundtrip() {
+        let seed = [7u8; 32];
+        let pem = build_openssh_ed25519_pem(seed, "test@n8");
+        let (sk, pubkey) = parse_openssh_ed25519_private_key(&pem).expect("valid OpenSSH Ed25519");
+        assert_eq!(sk.verifying_key().to_bytes(), pubkey);
+        assert!(parse_openssh_ed25519_private_key("not a key").is_none());
+
+        let (signed_url, auth_hdr) =
+            sign_ollama_cloud_get("https://ollama.com/api/tags?ts=123", &pem, 1_700_000_000)
+                .expect("signed");
+        assert_eq!(signed_url, "https://ollama.com/api/tags?ts=1700000000");
+        assert!(verify_ollama_auth_header(
+            &auth_hdr,
+            "GET",
+            "/api/tags?ts=1700000000",
+            &pubkey
+        ));
+    }
+
+    #[test]
+    fn cloud_catalog_filters_capabilities_supports_model_key_and_bare_aliases() {
+        let body = r#"{
+            "models": [
+                {"name": "glm-5", "capabilities": ["completion", "tools"]},
+                {"model": "gemma4:31b", "capabilities": ["completion"]},
+                {"name": "gpt-oss:120b"},
+                {"name": "clef:27b", "capabilities": ["insert"]},
+                {"name": "glm-5:cloud", "capabilities": []},
+                {"name": "   "}
+            ]
+        }"#;
+        let parsed = parse_cloud_catalog_with_options(body, Some("completion"), true).unwrap();
+        assert_eq!(
+            parsed.models,
+            vec!["glm-5:cloud", "gemma4:31b-cloud", "gpt-oss:120b-cloud"]
+        );
+        assert_eq!(
+            parsed.bare_alias_candidates,
+            vec!["gemma4:cloud", "gpt-oss:cloud"]
+        );
+        assert_eq!(bare_cloud_alias("gemma4:31b").as_deref(), Some("gemma4:cloud"));
+        assert_eq!(bare_cloud_alias("glm-5"), None);
+        assert_eq!(bare_cloud_alias("glm-5:cloud"), None);
+    }
+
+    #[test]
+    fn cloud_recommendations_show_response_and_env_parsing() {
+        let rec_body = r#"{"recommendations":[
+            {"model":"kimi-k2.5:cloud","capabilities":["completion"]},
+            {"model":"clef:27b-cloud","capabilities":["insert"]},
+            {"model":"qwen3:8b","capabilities":["completion"]}
+        ]}"#;
+        assert_eq!(
+            parse_cloud_recommendations(rec_body, Some("completion")),
+            vec!["kimi-k2.5:cloud"]
+        );
+        assert!(show_response_allows_cloud_model(
+            r#"{"capabilities":["completion","tools"]}"#,
+            Some("completion")
+        ));
+        assert!(show_response_allows_cloud_model(r#"{}"#, Some("completion")));
+        assert!(!show_response_allows_cloud_model(
+            r#"{"capabilities":["insert"]}"#,
+            Some("completion")
+        ));
+        assert_eq!(
+            parse_cloud_models_env(" glm-5:cloud , , gemma4:cloud , glm-5:cloud "),
+            vec!["glm-5:cloud", "gemma4:cloud"]
+        );
+    }
+
+    #[test]
+    fn local_models_spec_ollama_defaults_and_opt_outs() {
+        let lm = LocalModelsSpec {
+            cloud_catalog_url: Some("https://ollama.com/api/tags".into()),
+            ..Default::default()
+        };
+        assert_eq!(lm.resolved_cloud_auth_key_path(), Some(".ollama/id_ed25519"));
+        assert_eq!(lm.resolved_cloud_api_key_env(), Some("OLLAMA_API_KEY"));
+        assert_eq!(
+            lm.resolved_cloud_recommendations_path(),
+            Some("/api/experimental/model-recommendations")
+        );
+        assert_eq!(lm.resolved_cloud_required_capability(), Some("completion"));
+        assert_eq!(
+            lm.resolved_cloud_models_env(),
+            Some("NEMESIS8_OLLAMA_CLOUD_MODELS")
+        );
+
+        let opted_out = LocalModelsSpec {
+            cloud_catalog_url: Some("https://ollama.com/api/tags".into()),
+            cloud_auth_key_path: Some(String::new()),
+            cloud_recommendations_path: Some(String::new()),
+            cloud_required_capability: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(opted_out.resolved_cloud_auth_key_path(), None);
+        assert_eq!(opted_out.resolved_cloud_recommendations_path(), None);
+        assert_eq!(opted_out.resolved_cloud_required_capability(), None);
+    }
+
+    #[tokio::test]
+    async fn discover_cloud_models_async_signed_recs_and_show_aliases() {
+        let seed = [11u8; 32];
+        let pem = build_openssh_ed25519_pem(seed, "async@n8");
+        let pubkey = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("id_ed25519");
+        std::fs::write(&key_path, &pem).unwrap();
+
+        let srv = spawn_mock_http(move |method, path, headers, body| {
+            if method == "GET" && path.starts_with("/api/tags") {
+                let Some(auth) = headers.get("authorization") else {
+                    return (401, r#"{"error":"missing auth"}"#.to_string());
+                };
+                if !verify_ollama_auth_header(auth, method, path, &pubkey) {
+                    return (401, r#"{"error":"bad sig"}"#.to_string());
+                }
+                return (
+                    200,
+                    r#"{"models":[
+                        {"name":"glm-5.1","capabilities":["completion"]},
+                        {"model":"gemma4:31b","capabilities":["completion"]},
+                        {"name":"gpt-oss:120b","capabilities":["completion"]},
+                        {"name":"clef:27b","capabilities":["insert"]}
+                    ]}"#
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/api/experimental/model-recommendations" {
+                return (
+                    200,
+                    r#"{"recommendations":[
+                        {"model":"kimi-k2.5:cloud","capabilities":["completion"]},
+                        {"model":"qwen3:8b","capabilities":["completion"]}
+                    ]}"#
+                    .to_string(),
+                );
+            }
+            if method == "POST" && path == "/api/show" {
+                let req: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let model = req.get("model").and_then(|v| v.as_str()).unwrap_or("");
+                if model == "gemma4:cloud" {
+                    return (200, r#"{"capabilities":["completion","tools"]}"#.to_string());
+                }
+                return (404, r#"{"error":"not found"}"#.to_string());
+            }
+            (404, "{}".to_string())
+        });
+
+        let spec = spec_with_local_models(LocalModelsSpec {
+            models_key: "provider.ollama.models".into(),
+            cloud_catalog_url: Some(format!("{}/api/tags", srv.base_url)),
+            cloud_auth_key_path: Some(key_path.to_string_lossy().into_owned()),
+            cloud_api_key_env: Some(String::new()),
+            cloud_recommendations_path: Some("/api/experimental/model-recommendations".into()),
+            cloud_required_capability: Some("completion".into()),
+            cloud_include_base_aliases: true,
+            ..Default::default()
+        });
+
+        let got = discover_cloud_models_async(&spec, Some(&srv.base_url), true)
+            .await
+            .expect("discovered");
+        assert_eq!(
+            got,
+            vec![
+                "glm-5.1:cloud",
+                "gemma4:31b-cloud",
+                "gpt-oss:120b-cloud",
+                "kimi-k2.5:cloud",
+                "gemma4:cloud",
+            ]
+        );
+    }
+
+    #[test]
+    fn discover_cloud_models_blocking_bearer_fallback_and_no_host_key() {
+        let seed = [22u8; 32];
+        let pem = build_openssh_ed25519_pem(seed, "blocking@n8");
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("id_ed25519");
+        std::fs::write(&key_path, &pem).unwrap();
+
+        let srv = spawn_mock_http(move |method, path, headers, _body| {
+            if method == "GET" && path == "/bearer-only/tags" {
+                if headers.get("authorization").map(String::as_str) == Some("Bearer tok-secret") {
+                    return (200, r#"{"models":[{"name":"glm-5"}]}"#.to_string());
+                }
+                return (401, r#"{"error":"unauthorized"}"#.to_string());
+            }
+            if method == "GET" && path == "/fallback/tags" {
+                if headers.contains_key("authorization") {
+                    return (401, r#"{"error":"reject auth to trigger fallback"}"#.to_string());
+                }
+                return (200, r#"{"models":[{"name":"qwen3-coder:480b"}]}"#.to_string());
+            }
+            (404, "{}".to_string())
+        });
+
+        let env_var = "N8_TEST_PROVIDER_DEF_BEARER_KEY";
+        unsafe { std::env::set_var(env_var, "tok-secret") };
+        let bearer_spec = spec_with_local_models(LocalModelsSpec {
+            models_key: "provider.ollama.models".into(),
+            cloud_catalog_url: Some(format!("{}/bearer-only/tags", srv.base_url)),
+            cloud_api_key_env: Some(env_var.into()),
+            cloud_include_base_aliases: false,
+            ..Default::default()
+        });
+        let bearer_got =
+            discover_cloud_models_blocking(&bearer_spec, Some(&srv.base_url), true).unwrap();
+        assert_eq!(bearer_got, vec!["glm-5:cloud"]);
+
+        // With allow_host_key=true + Bearer 401 -> fallback unauthenticated succeeds.
+        // With allow_host_key=false -> SSH key is never sent.
+        let fallback_spec = spec_with_local_models(LocalModelsSpec {
+            models_key: "provider.ollama.models".into(),
+            cloud_catalog_url: Some(format!("{}/fallback/tags", srv.base_url)),
+            cloud_auth_key_path: Some(key_path.to_string_lossy().into_owned()),
+            cloud_api_key_env: Some(env_var.into()),
+            cloud_include_base_aliases: false,
+            ..Default::default()
+        });
+        let fallback_got =
+            discover_cloud_models_blocking(&fallback_spec, Some(&srv.base_url), true).unwrap();
+        assert_eq!(fallback_got, vec!["qwen3-coder:480b-cloud"]);
+        unsafe { std::env::remove_var(env_var) };
+
+        let container_spec = spec_with_local_models(LocalModelsSpec {
+            models_key: "provider.ollama.models".into(),
+            cloud_catalog_url: Some(format!("{}/fallback/tags", srv.base_url)),
+            cloud_auth_key_path: Some(key_path.to_string_lossy().into_owned()),
+            cloud_api_key_env: Some(String::new()),
+            cloud_include_base_aliases: false,
+            ..Default::default()
+        });
+        let container_got =
+            discover_cloud_models_blocking(&container_spec, Some(&srv.base_url), false).unwrap();
+        assert_eq!(container_got, vec!["qwen3-coder:480b-cloud"]);
+    }
 }

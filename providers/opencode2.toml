@@ -3,9 +3,7 @@
 # Ships as a DIFFERENT npm package than 1.x: `@opencode/cli` (1.x stays on
 # `opencode-ai`). Verified on the registry 2026-10-16: @opencode/cli latest =
 # 2.0.31, and it installs TWO bin names — `opencode` AND `opencode2`, both the
-# same executable. We launch via the dedicated `opencode2` binary so this entry
-# COEXISTS with the 1.x `opencode` provider in one image without a launch-path
-# collision.
+# same executable. We launch via the dedicated `opencode2` binary.
 #
 # OPT-IN (install.default = false): the default image ships opencode 1.x.
 # To build with 2.x, swap `opencode` for `opencode2` in INSTALL_PROVIDERS.
@@ -16,18 +14,15 @@
 # (True side-by-side coexistence would need @opencode/cli in an isolated npm
 # prefix with only its `opencode2` bin symlinked onto PATH -- not implemented.)
 #
-# Config/session wiring below is carried over from opencode 1.x as the starting
-# point. 2.0 rebuilt its server/API from scratch, so the exact run subcommand,
-# danger flag, opencode.json schema, and sqlite session-store layout still need
-# a live check on a rebuilt image before they're trusted (the telemetry tool
-# tailer in particular — session_db_reader below assumes the 1.x `part` schema).
+# Interactive model picks are written to opencode.json; the run subcommand
+# also accepts --model. Both OpenCode versions use the same SQLite path.
 [provider]
 name = "opencode2"
 aliases = ["oc2"]
 emoji = "🚀"
 binary = "opencode2"
 install_package = "@opencode/cli"
-picker_hint = "OpenCode 2.x (major rewrite). Listed = local Ollama models; pick any other model inside opencode (Ctrl+P → Models)."
+picker_hint = "OpenCode 2.x (major rewrite). Listed = local + Ollama cloud models; pick any other model inside opencode (Ctrl+P → Models)."
 
 [provider.install]
 kind = "npm"
@@ -71,7 +66,13 @@ exec_subcommand = "run"
 config_merge = { permission = "allow" }
 
 [provider.model]
+# opencode 2.x removed `--model` from the top-level TUI command (`Unrecognized
+# flag: --model in command opencode`); only `opencode2 run` accepts `--model`.
+# Write the launch pick to opencode.json's `model` key so interactive launches
+# honor it too, and pass `--model` only for non-interactive `run`.
 flag = "--model"
+exec_only_flag = true
+config_key = "model"
 env_source = "CODEX_DEFAULT_MODEL"
 local_daemon_env = "OLLAMA_HOST"
 local_daemon_default_url = "http://localhost:11434"
@@ -80,6 +81,19 @@ local_daemon_model_prefix = "ollama/"
 [provider.local_models]
 models_key = "provider.ollama.models"
 shape = "map"
+# Ollama cloud models (glm-5.3-flash:cloud, deepseek-v4-pro:cloud, gemma4:cloud, ...)
+# run through the local daemon without being pulled, so /api/tags never lists them.
+# Host n8 signs cloud_catalog_url via ~/.ollama/id_ed25519 (or OLLAMA_API_KEY),
+# unions signed daemon recommendations, verifies bare <base>:cloud aliases via
+# /api/show, filters to completion-capable models, and forwards only the resolved
+# model IDs into the container via NEMESIS8_OLLAMA_CLOUD_MODELS. NEMESIS8_OLLAMA_CLOUD=0 skips it.
+cloud_catalog_url = "https://ollama.com/api/tags"
+cloud_auth_key_path = ".ollama/id_ed25519"
+cloud_api_key_env = "OLLAMA_API_KEY"
+cloud_recommendations_path = "/api/experimental/model-recommendations"
+cloud_required_capability = "completion"
+cloud_include_base_aliases = true
+cloud_models_env = "NEMESIS8_OLLAMA_CLOUD_MODELS"
 
 [provider.api_keys]
 optional = true
@@ -96,10 +110,8 @@ write_to_file = "AGENTS.md"
 supports_sessions = true
 resume_flag = "-s"
 session_dirs = [".local/share/opencode"]
-# Session store: sqlite db read by the "opencode" engine. ASSUMES the 1.x
-# `part`-table schema — unverified against 2.x's rebuilt storage. If 2.x moved
-# or reshaped the store, this needs updating (tool-call telemetry would go empty
-# but launch is unaffected).
+# The shared OpenCode reader supports 2.x session_v2 and session_part, as
+# well as the legacy session and part tables retained after an upgrade.
 session_db_file = "opencode.db"
 session_db_parent = "opencode"
 session_db_reader = "opencode"

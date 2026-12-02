@@ -80,6 +80,8 @@ tar = "0.4"
 # Gunzip the GitHub source tarball fetched by `n8 build` on installs (no git needed)
 flate2 = "1"
 bytes = "1"
+base64 = "0.22"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 
 # TUI progress display
 ratatui = "0.29"

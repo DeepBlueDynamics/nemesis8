@@ -778,6 +778,10 @@ impl DockerOps {
         self.gateway_port = port;
     }
 
+    /// Gateway listen port (`n8 --port`, default [`crate::gateway::DEFAULT_PORT`]).
+    pub fn gateway_port(&self) -> u16 {
+        self.gateway_port
+    }
     /// Get a reference to the underlying bollard Docker client
     pub fn docker(&self) -> &Docker {
         &self.docker
@@ -2216,6 +2220,17 @@ impl DockerOps {
                     keys.push(k.clone());
                 }
             }
+            if let Some(env_name) = def
+                .provider
+                .local_models
+                .as_ref()
+                .and_then(|lm| lm.resolved_cloud_api_key_env())
+            {
+                let name = env_name.to_string();
+                if !keys.contains(&name) {
+                    keys.push(name);
+                }
+            }
         }
         // Socket-MCP registry: forward each server's bearer-token env so the
         // in-container config-gen can read the value for its Authorization
@@ -2294,6 +2309,43 @@ impl DockerOps {
         }
 
         env.push("CODEX_UNSAFE_ALLOW_NO_SANDBOX=1".to_string());
+
+        // Forward resolved Ollama cloud model ids (NEVER ~/.ollama/id_ed25519)
+        // when the provider declares a cloud catalog and cloud is enabled.
+        if !crate::provider_def::ollama_cloud_disabled() {
+            if let Some(def) = registry.get(&config.provider.0) {
+                if let Some(lm) = &def.provider.local_models {
+                    if lm.resolved_cloud_catalog_url().is_some() {
+                        if let Some(env_name) = lm.resolved_cloud_models_env() {
+                            let prefix = format!("{env_name}=");
+                            if !env.iter().any(|e| e.starts_with(&prefix)) {
+                                if let Ok(raw) = std::env::var(env_name) {
+                                    let parsed = crate::provider_def::parse_cloud_models_env(&raw);
+                                    if !parsed.is_empty() {
+                                        env.push(format!("{env_name}={}", parsed.join(",")));
+                                    }
+                                } else {
+                                    let base = crate::provider_def::daemon_base_url_for_spec(
+                                        &def.provider,
+                                        false,
+                                    );
+                                    if let Some(models) =
+                                        crate::provider_def::resolve_host_cloud_models_for_launch(
+                                            &def.provider,
+                                            &base,
+                                        )
+                                    {
+                                        if !models.is_empty() {
+                                            env.push(format!("{env_name}={}", models.join(",")));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Set HOME so Codex finds auth.json in the persistent volume
         env.push("HOME=/opt/nemesis8".to_string());
@@ -3646,6 +3698,16 @@ mod tests {
     }
 }
 
+
+/// Format an OSC 777 session announcement (`ESC ] 777 ; n8 ; session=... ; workspace=... ; event=... BEL`),
+/// stripping `;` and control characters from values so `;` stays an unambiguous field delimiter.
+pub fn format_session_osc(session_id: Option<&str>, workspace: &str, event: &str) -> String {
+    let clean = |s: &str| -> String { s.chars().filter(|c| *c != ';' && !c.is_control()).collect() };
+    let id = session_id.map(clean).unwrap_or_default();
+    let ws = clean(workspace);
+    let ev = clean(event);
+    format!("\x1b]777;n8;session={id};workspace={ws};event={ev}\x07")
+}
 #[cfg(test)]
 mod pane_binding_tests {
     use super::{hyperia_token_from_env, hyperia_token_from_run_args, record_hyperia_host_pane_at};
