@@ -46,6 +46,8 @@ pub mod logpane;
 pub mod tool_events;
 pub mod trainer_api;
 pub mod transcript;
+pub mod lume_project;
+pub mod session_export;
 
 
 
