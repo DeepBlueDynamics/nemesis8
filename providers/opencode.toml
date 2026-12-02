@@ -11,7 +11,7 @@ binary = "opencode"
 install_package = "opencode-ai"
 # Shown under the model picker: the listed models are local Ollama only; any
 # other model can be selected from inside opencode itself.
-picker_hint = "Listed = local Ollama models. Not here? Pick any model inside opencode (Ctrl+P → Models)."
+picker_hint = "Listed = local + Ollama cloud models. Not here? Pick any model inside opencode (Ctrl+P → Models)."
 
 [provider.install]
 kind = "npm"
@@ -74,10 +74,19 @@ local_daemon_model_prefix = "ollama/"
 [provider.local_models]
 models_key = "provider.ollama.models"
 shape = "map"
-# Ollama cloud models (glm-5.2:cloud, deepseek-v4-pro:cloud, ...) run through
-# the local daemon but are never pulled, so /api/tags can't list them. Add the
-# public catalog so they show in opencode's picker. NEMESIS8_OLLAMA_CLOUD=0 skips it.
+# Ollama cloud models (glm-5.3-flash:cloud, deepseek-v4-pro:cloud, gemma4:cloud, ...)
+# run through the local daemon without being pulled, so /api/tags never lists them.
+# Host n8 signs cloud_catalog_url via ~/.ollama/id_ed25519 (or OLLAMA_API_KEY),
+# unions signed daemon recommendations, verifies bare <base>:cloud aliases via
+# /api/show, filters to completion-capable models, and forwards only the resolved
+# model IDs into the container via NEMESIS8_OLLAMA_CLOUD_MODELS. NEMESIS8_OLLAMA_CLOUD=0 skips it.
 cloud_catalog_url = "https://ollama.com/api/tags"
+cloud_auth_key_path = ".ollama/id_ed25519"
+cloud_api_key_env = "OLLAMA_API_KEY"
+cloud_recommendations_path = "/api/experimental/model-recommendations"
+cloud_required_capability = "completion"
+cloud_include_base_aliases = true
+cloud_models_env = "NEMESIS8_OLLAMA_CLOUD_MODELS"
 
 [provider.api_keys]
 # Multi-provider: opencode reads its own env keys (forwarded by build_env) /
@@ -101,9 +110,8 @@ write_to_file = "AGENTS.md"
 supports_sessions = true
 resume_flag = "-s"
 session_dirs = [".local/share/opencode"]
-# Session store: sqlite db read by the "opencode" engine (id/directory/
-# timestamps come from its `session` table; `directory` is the workspace
-# ground truth). Guarded to its own dir name.
+# OpenCode 1.x uses session and part. The shared SQLite reader also handles
+# session_v2 and session_part in databases opened by OpenCode 2.x.
 session_db_file = "opencode.db"
 session_db_parent = "opencode"
 session_db_reader = "opencode"

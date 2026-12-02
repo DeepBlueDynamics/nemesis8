@@ -111,10 +111,7 @@ fn snapshot_session_ids(
 /// `;` / control chars are stripped from values since `;` delimits the fields.
 fn emit_session_osc(session_id: Option<&str>, workspace: &str, event: &str) {
     use std::io::Write as _;
-    let clean = |s: &str| -> String { s.chars().filter(|c| *c != ';' && !c.is_control()).collect() };
-    let id = session_id.map(clean).unwrap_or_default();
-    let ws = clean(workspace);
-    let seq = format!("\x1b]777;n8;session={id};workspace={ws};event={event}\x07");
+    let seq = nemesis8::docker::format_session_osc(session_id, workspace, event);
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(seq.as_bytes());
     let _ = out.flush();
@@ -222,7 +219,7 @@ fn main() {
     // to /opt/nemesis8/.monitor/events.jsonl. Best-effort: a failed spawn
     // doesn't block the provider from running.
     spawn_monitor();
-    spawn_lume();
+    let lume = spawn_lume();
 
     // If the host forwarded a GitHub token (GH_TOKEN/GITHUB_TOKEN, set by
     // build_env from the locally-logged-in gh), make `git` use it too so plain
@@ -288,6 +285,16 @@ fn main() {
     // gateway (GATEWAY_URL + NEMESIS8_AGENT_ID present). Best-effort.
     register_with_gateway(&def);
     expose_oauth_callbacks(&def);
+
+    // Ensure in-container `lume serve` has finished opening its TI store and
+    // bound 127.0.0.1:5863 BEFORE the agent CLI boots and probes HTTP MCP
+    // (`http://127.0.0.1:5863/mcp`). Placed here — not inside `spawn_lume` — so
+    // WAL replay overlaps with MCP install, config generation, CLI update, and
+    // gateway registration above; only starts `lume index` once `:5863` is up
+    // so indexing I/O doesn't contend with `lume serve` opening its store.
+    if let Some(lume) = lume {
+        finish_lume_startup(lume);
+    }
 
     // Blank the workspace's project-scoped .mcp.json for the session and
     // restore it on exit (see neutralize_workspace_mcp). Placed AFTER the
@@ -931,8 +938,10 @@ fn run_provider(def: &ProviderDef, prompt: Option<&str>, interactive: bool, dang
     // are applied via set_var above and would clobber the host-passed
     // selection before we read it here (issue #65).
     if let Some(model) = resolve_launch_model(spec) {
-        if let Some(ref flag) = spec.model.flag {
-            cmd.arg(flag).arg(model);
+        if should_pass_model_flag(spec, interactive) {
+            if let Some(ref flag) = spec.model.flag {
+                cmd.arg(flag).arg(model);
+            }
         }
     }
 
@@ -1119,9 +1128,10 @@ fn run_provider(def: &ProviderDef, prompt: Option<&str>, interactive: bool, dang
     }
 
     // Mark the workspace (container path, matching the session index) for any
-    // session that appeared during this run — the marker the host folds in.
+    // Mark the workspace (native host path when known, else container path)
+    // for any session that appeared during this run — the marker the host folds in.
     if let Some(base) = ws_marker_base.as_ref() {
-        let mark_ws = workspace_root();
+        let mark_ws = if host_ws.is_empty() { workspace_root() } else { host_ws.clone() };
         let after = snapshot_session_ids(&session_scan_dirs, session_db.as_ref(), &container_ws);
         for id in after.difference(&sessions_before) {
             nemesis8::session::write_workspace_marker(base, id, &mark_ws);
@@ -1298,27 +1308,7 @@ fn merge_json_into_toml(target: &mut toml_edit::Table, source: &serde_json::Map<
 /// host.docker.internal) first, then the live env, then local_daemon_default_url
 /// (which stays localhost for the host-side modal fetch).
 fn daemon_base_url(spec: &ProviderSpec) -> String {
-    let default_url = spec
-        .model
-        .local_daemon_default_url
-        .as_deref()
-        .unwrap_or("http://localhost:11434");
-    let mut base = spec
-        .model
-        .local_daemon_env
-        .as_deref()
-        .and_then(|e| {
-            spec.env_overrides
-                .get(e)
-                .cloned()
-                .or_else(|| std::env::var(e).ok())
-        })
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| default_url.to_string());
-    if !base.starts_with("http://") && !base.starts_with("https://") {
-        base = format!("http://{base}");
-    }
-    base.trim_end_matches('/').to_string()
+    nemesis8::provider_def::daemon_base_url_for_spec(spec, true)
 }
 
 /// Whether the daemon reports `model` as tool-capable — Ollama's `/api/show`
@@ -1366,48 +1356,113 @@ fn launch_daemon_model_id(launch_model: Option<&str>, prefix: Option<&str>) -> O
     (!id.is_empty()).then(|| id.to_string())
 }
 
-/// The local id of an Ollama cloud catalog entry. The catalog lists `glm-5.2`
-/// and `deepseek-v4-pro:0813`; the local daemon serves them as `glm-5.2:cloud`
-/// and `deepseek-v4-pro:0813-cloud`.
-fn cloud_model_id(catalog_name: &str) -> String {
-    if catalog_name.contains(':') {
-        format!("{catalog_name}-cloud")
-    } else {
-        format!("{catalog_name}:cloud")
+use nemesis8::provider_def::{
+    discover_cloud_models_blocking, ollama_cloud_disabled, parse_cloud_models_env,
+};
+#[cfg(test)]
+use nemesis8::provider_def::{cloud_model_id, parse_cloud_catalog};
+/// Whether this launch should pass `spec.model.flag` on the command line.
+/// Providers with `exec_only_flag = true` (opencode 2.x) reject `--model` on
+/// their interactive TUI command and receive the pick via `model.config_key`.
+fn should_pass_model_flag(spec: &ProviderSpec, interactive: bool) -> bool {
+    spec.model.flag.is_some() && !(interactive && spec.model.exec_only_flag)
+}
+
+/// Set or clear a dotted key (e.g. `"model"`) in a JSON/TOML provider config
+/// file without disturbing sibling keys. Clearing when `model` is `None` keeps
+/// `"default (provider chooses)"` from inheriting a prior `-m` run's pick.
+fn apply_model_config_key(
+    path: &Path,
+    format: &str,
+    key: &str,
+    model: Option<&str>,
+) -> anyhow::Result<()> {
+    let parts: Vec<&str> = key.trim().split('.').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Ok(());
     }
+    let chosen = model.map(str::trim).filter(|m| !m.is_empty());
+
+    if format == "toml" {
+        if chosen.is_none() && !path.is_file() {
+            return Ok(());
+        }
+        let existing = if path.is_file() {
+            std::fs::read_to_string(path)?
+        } else {
+            String::new()
+        };
+        let mut doc = existing
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap_or_else(|_| toml_edit::DocumentMut::new());
+        if let Some(m) = chosen {
+            let mut cur = doc.as_table_mut();
+            for part in &parts[..parts.len() - 1] {
+                let entry = cur
+                    .entry(part)
+                    .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+                let Some(next) = entry.as_table_mut() else {
+                    return Ok(());
+                };
+                cur = next;
+            }
+            cur[parts[parts.len() - 1]] = toml_edit::value(m);
+            std::fs::write(path, doc.to_string())?;
+        } else {
+            let mut cur = doc.as_table_mut();
+            for part in &parts[..parts.len() - 1] {
+                let Some(next) = cur.get_mut(part).and_then(|i| i.as_table_mut()) else {
+                    return Ok(());
+                };
+                cur = next;
+            }
+            if cur.remove(parts[parts.len() - 1]).is_some() {
+                std::fs::write(path, doc.to_string())?;
+            }
+        }
+    } else if format == "json" {
+        if chosen.is_none() && !path.is_file() {
+            return Ok(());
+        }
+        let mut doc = if path.is_file() {
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path)?)
+                .unwrap_or_else(|_| serde_json::json!({}))
+        } else {
+            serde_json::json!({})
+        };
+        if let Some(m) = chosen {
+            let pointer = format!("/{}", parts.join("/"));
+            set_json_pointer(&mut doc, &pointer, serde_json::Value::String(m.to_string()));
+            std::fs::write(path, serde_json::to_string_pretty(&doc)?)?;
+        } else {
+            let mut cur = &mut doc;
+            for part in &parts[..parts.len() - 1] {
+                let Some(next) = cur.as_object_mut().and_then(|o| o.get_mut(*part)) else {
+                    return Ok(());
+                };
+                cur = next;
+            }
+            let removed = cur
+                .as_object_mut()
+                .and_then(|o| o.remove(parts[parts.len() - 1]))
+                .is_some();
+            if removed {
+                std::fs::write(path, serde_json::to_string_pretty(&doc)?)?;
+            }
+        }
+    }
+    Ok(())
 }
 
-/// Parse an Ollama cloud catalog (`{"models":[{"name":..}]}`) into local ids.
-fn parse_cloud_catalog(body: &str) -> Option<Vec<String>> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    Some(
-        v.get("models")?
-            .as_array()?
-            .iter()
-            .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
-            .map(|n| n.trim())
-            .filter(|n| !n.is_empty())
-            .map(cloud_model_id)
-            .collect(),
-    )
-}
-
-/// Fetch the cloud catalog. Cloud models run through the local daemon without
-/// being pulled (and can't be pulled), so /api/tags never lists them. None on
-/// any failure; the caller keeps the pulled models.
-fn fetch_cloud_catalog(url: &str) -> Option<Vec<String>> {
-    let body = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .build()
-        .ok()?
-        .get(url)
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .text()
-        .ok()?;
-    parse_cloud_catalog(&body)
+/// Write (or clear) the launch model in the provider's config file when the
+/// provider TOML declares `[provider.model].config_key` (e.g. opencode2).
+fn write_launch_model_to_config(spec: &ProviderSpec, provider_dir: &Path) -> anyhow::Result<()> {
+    let Some(key) = spec.model.config_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) else {
+        return Ok(());
+    };
+    let path = provider_dir.join(&spec.config_dir.filename);
+    let model = resolve_launch_model(spec);
+    apply_model_config_key(&path, &spec.config_dir.format, key, model.as_deref())
 }
 
 /// Whether the daemon can serve `model` — Ollama's `/api/show` answers 200 for
@@ -1466,21 +1521,35 @@ fn write_local_models(spec: &ProviderSpec, provider_dir: &Path) -> anyhow::Resul
     // (providers that declare cloud_catalog_url; NEMESIS8_OLLAMA_CLOUD=0 skips
     // it) and make sure the launch model itself is listed.
     let pulled = names.len();
-    let cloud_off = std::env::var("NEMESIS8_OLLAMA_CLOUD").is_ok_and(|v| v.trim() == "0");
-    if let Some(url) = lm.cloud_catalog_url.as_deref().filter(|u| !u.is_empty() && !cloud_off) {
-        match fetch_cloud_catalog(url) {
-            Some(cloud) => {
-                for id in cloud {
-                    if !names.contains(&id) {
-                        names.push(id);
-                    }
+    let cloud_off = ollama_cloud_disabled();
+    if !cloud_off {
+        let host_cloud = lm
+            .resolved_cloud_models_env()
+            .and_then(|k| std::env::var(k).ok())
+            .map(|raw| parse_cloud_models_env(&raw))
+            .filter(|list| !list.is_empty());
+        if let Some(cloud) = host_cloud {
+            for id in cloud {
+                if !names.contains(&id) {
+                    names.push(id);
                 }
             }
-            None => elog!(
-                "[nemesis8-entry] warning: couldn't fetch the cloud model list from {url}; \
-                 {} will only list pulled models this session.",
-                spec.name
-            ),
+        } else if let Some(url) = lm.resolved_cloud_catalog_url() {
+            let base = daemon_base_url(spec);
+            match discover_cloud_models_blocking(spec, Some(&base), false) {
+                Some(cloud) => {
+                    for id in cloud {
+                        if !names.contains(&id) {
+                            names.push(id);
+                        }
+                    }
+                }
+                None => elog!(
+                    "[nemesis8-entry] warning: couldn't fetch the cloud model list from {url}; \
+                     {} will only list pulled models this session.",
+                    spec.name
+                ),
+            }
         }
     }
     let cloud_count = names.len() - pulled;
@@ -1753,6 +1822,7 @@ fn write_provider_config(def: &ProviderDef, ws_config: &Config, danger: bool) ->
         // Enumerate the local daemon's models into the agent's config (generic;
         // opencode → main config, pi → models.json) so it can select them.
         write_local_models(spec, &provider_dir)?;
+        write_launch_model_to_config(spec, &provider_dir)?;
 
         elog!(
             "[nemesis8-entry] wrote {} config (no MCP servers)",
@@ -2146,6 +2216,7 @@ fn write_provider_config(def: &ProviderDef, ws_config: &Config, danger: bool) ->
     // `--model ollama/glm-5.2:cloud` was discarded and it fell back to its own
     // default. Enumeration must run wherever the config is written.
     write_local_models(spec, &provider_dir)?;
+    write_launch_model_to_config(spec, &provider_dir)?;
 
     elog!(
         "[nemesis8-entry] wrote {} config with {} MCP tools",
@@ -2661,25 +2732,78 @@ fn append_tool_events(events_file: &str, events: &[serde_json::Value]) {
 /// to a log file under the lume dir instead of inheriting the container's
 /// terminal, so the agent keeps a clean screen and the detail is still on disk.
 fn lume_log_stderr() -> std::process::Stdio {
+    let log_path = "/opt/nemesis8/lume/lume.log";
+    // Bound shared log growth across long-lived containers (POSIX rename keeps
+    // existing open fds valid while new runs write to a fresh file).
+    if let Ok(meta) = std::fs::metadata(log_path) {
+        if meta.len() > 16 * 1024 * 1024 {
+            let _ = std::fs::rename(log_path, "/opt/nemesis8/lume/lume.log.1");
+        }
+    }
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("/opt/nemesis8/lume/lume.log")
+        .open(log_path)
         .map(std::process::Stdio::from)
         .unwrap_or_else(|_| std::process::Stdio::null())
 }
 
-/// Supervise `lume serve` + background index + OTLP telemetry tailer.
-/// Gated on `/usr/local/bin/lume` existing.
-fn spawn_lume() {
+struct PendingLume {
+    child: std::process::Child,
+    lume_bin: &'static str,
+    ti_enabled: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LumeReadyOutcome {
+    Ready,
+    Exited(Option<i32>),
+    TimedOut,
+}
+
+/// Poll `probe_health` until `lume serve` answers HTTP 200 on `:5863/health`,
+/// `check_exited` reports the child process died, or `timeout` elapses. Using
+/// `/health` (rather than a bare TCP connect-and-drop) verifies the HTTP router
+/// is serving after TI WAL replay without logging `Broken pipe` on `:5863`.
+fn wait_for_lume_health<P, E>(
+    timeout: Duration,
+    poll_interval: Duration,
+    mut probe_health: P,
+    mut check_exited: E,
+) -> LumeReadyOutcome
+where
+    P: FnMut() -> bool,
+    E: FnMut() -> Option<Option<i32>>,
+{
+    let start = std::time::Instant::now();
+    loop {
+        if probe_health() {
+            return LumeReadyOutcome::Ready;
+        }
+        if let Some(code) = check_exited() {
+            return LumeReadyOutcome::Exited(code);
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return LumeReadyOutcome::TimedOut;
+        }
+        std::thread::sleep(poll_interval.min(timeout - elapsed));
+    }
+}
+
+/// Spawn `lume serve` early in boot so its TI store open / WAL replay runs in
+/// parallel with config + MCP setup. Call [`finish_lume_startup`] before
+/// launching the agent CLI to await `:5863/health` and kick off `lume index`
+/// plus the OTLP tailer. Gated on `/usr/local/bin/lume` existing.
+fn spawn_lume() -> Option<PendingLume> {
     let lume_bin = "/usr/local/bin/lume";
     if !std::path::Path::new(lume_bin).is_file() {
-        return;
+        return None;
     }
 
     if let Err(e) = std::fs::create_dir_all("/opt/nemesis8/lume") {
         elog!("[nemesis8-entry] could not create lume dir: {e}");
-        return;
+        return None;
     }
 
     use std::process::Stdio;
@@ -2728,13 +2852,64 @@ fn spawn_lume() {
                 child.id(),
                 if ti_enabled { "TI telemetry on" } else { "search-only" }
             );
-            Box::leak(Box::new(child));
+            Some(PendingLume {
+                child,
+                lume_bin,
+                ti_enabled,
+            })
         }
         Err(e) => {
             elog!("[nemesis8-entry] could not start lume serve: {e}");
+            None
+        }
+    }
+}
+
+/// Wait for `lume serve` to accept HTTP requests on `127.0.0.1:5863/health`
+/// before the agent starts its MCP handshake, then launch background workspace
+/// indexing and (when TI is enabled) the OTLP tailer. Without this gate, a
+/// recycled container name whose TI store holds megabytes of prior WAL/shards
+/// on a Docker Desktop bind mount can take several seconds to open — causing
+/// agents that probe `http://127.0.0.1:5863/mcp` once at boot (e.g. opencode2)
+/// to hit `ECONNREFUSED` and mark `lume` permanently failed.
+fn finish_lume_startup(mut pending: PendingLume) {
+    use std::process::Stdio;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(250))
+        .build()
+        .ok();
+    let outcome = wait_for_lume_health(
+        Duration::from_secs(30),
+        Duration::from_millis(100),
+        || {
+            client
+                .as_ref()
+                .and_then(|c| c.get("http://127.0.0.1:5863/health").send().ok())
+                .is_some_and(|r| r.status().is_success())
+        },
+        || pending.child.try_wait().ok().flatten().map(|s| s.code()),
+    );
+
+    match outcome {
+        LumeReadyOutcome::Ready => {
+            Box::leak(Box::new(pending.child));
+        }
+        LumeReadyOutcome::Exited(code) => {
+            elog!(
+                "[nemesis8-entry] warning: lume serve exited before :5863 became ready (code {:?}); see /opt/nemesis8/lume/lume.log",
+                code
+            );
+            return;
+        }
+        LumeReadyOutcome::TimedOut => {
+            elog!(
+                "[nemesis8-entry] warning: lume serve still warming up after 30s; continuing launch"
+            );
+            Box::leak(Box::new(pending.child));
         }
     }
 
+    let lume_bin = pending.lume_bin;
     std::thread::spawn(move || {
         let ws = std::env::var("NEMESIS8_WORKSPACE").unwrap_or_else(|_| "/workspace".to_string());
         elog!("[nemesis8-entry] indexing workspace {ws} with lume in background");
@@ -2757,7 +2932,7 @@ fn spawn_lume() {
 
     // Only tail → OTLP when TI is on; otherwise there's no receiver and it would
     // just spam a dead :5863 every 3s.
-    if ti_enabled {
+    if pending.ti_enabled {
         spawn_lume_otlp_tailer();
     }
 }
@@ -3192,7 +3367,10 @@ mod otlp_tailer_tests {
 
 #[cfg(test)]
 mod daemon_model_list_tests {
-    use super::{cloud_model_id, launch_daemon_model_id, parse_cloud_catalog};
+    use super::{
+        apply_model_config_key, cloud_model_id, launch_daemon_model_id, parse_cloud_catalog,
+        should_pass_model_flag,
+    };
 
     #[test]
     fn launch_model_with_prefix_maps_to_daemon_id() {
@@ -3232,7 +3410,283 @@ mod daemon_model_list_tests {
     #[test]
     fn opencode_toml_declares_the_cloud_catalog() {
         let def: crate::ProviderDef = toml::from_str(include_str!("../providers/opencode.toml")).unwrap();
-        let lm = def.provider.local_models.expect("opencode has local_models");
+        let lm = def.provider.local_models.as_ref().expect("opencode has local_models");
         assert_eq!(lm.cloud_catalog_url.as_deref(), Some("https://ollama.com/api/tags"));
+        assert!(should_pass_model_flag(&def.provider, true));
+        assert!(should_pass_model_flag(&def.provider, false));
+    }
+
+    #[test]
+    fn opencode2_toml_declares_cloud_catalog_and_config_model_delivery() {
+        let def: crate::ProviderDef = toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+        let lm = def.provider.local_models.as_ref().expect("opencode2 has local_models");
+        assert_eq!(lm.cloud_catalog_url.as_deref(), Some("https://ollama.com/api/tags"));
+        assert_eq!(def.provider.model.config_key.as_deref(), Some("model"));
+        assert!(def.provider.model.exec_only_flag);
+        assert!(
+            !should_pass_model_flag(&def.provider, true),
+            "opencode2 TUI rejects --model; interactive must skip the CLI flag"
+        );
+        assert!(
+            should_pass_model_flag(&def.provider, false),
+            "opencode2 run accepts --model in non-interactive mode"
+        );
+    }
+
+    #[test]
+    fn model_config_key_sets_and_clears_without_touching_siblings() {
+        let dir = std::env::temp_dir().join(format!("n8-oc2-model-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("opencode.json");
+        std::fs::write(
+            &path,
+            r#"{"permission":"allow","provider":{"ollama":{"name":"Ollama (local)"}}}"#,
+        )
+        .unwrap();
+
+        apply_model_config_key(&path, "json", "model", Some("ollama/glm-5.3-flash:cloud")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["model"], "ollama/glm-5.3-flash:cloud");
+        assert_eq!(v["permission"], "allow");
+        assert_eq!(v["provider"]["ollama"]["name"], "Ollama (local)");
+
+        apply_model_config_key(&path, "json", "model", None).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v2.get("model").is_none(), "default launch must clear prior model pick");
+        assert_eq!(v2["permission"], "allow");
+        assert_eq!(v2["provider"]["ollama"]["name"], "Ollama (local)");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lume_readiness_tests {
+    use super::{wait_for_lume_health, LumeReadyOutcome};
+    use std::time::Duration;
+
+    #[test]
+    fn immediate_ready_does_not_sleep() {
+        let mut polls = 0usize;
+        let got = wait_for_lume_health(
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            || {
+                polls += 1;
+                true
+            },
+            || None,
+        );
+        assert_eq!(got, LumeReadyOutcome::Ready);
+        assert_eq!(polls, 1);
+    }
+
+    #[test]
+    fn waits_for_slow_ti_store_open_then_succeeds() {
+        let mut polls = 0usize;
+        let got = wait_for_lume_health(
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            || {
+                polls += 1;
+                polls >= 4
+            },
+            || None,
+        );
+        assert_eq!(got, LumeReadyOutcome::Ready);
+        assert_eq!(polls, 4);
+    }
+
+    #[test]
+    fn child_exit_aborts_wait_immediately() {
+        let start = std::time::Instant::now();
+        let got = wait_for_lume_health(
+            Duration::from_secs(15),
+            Duration::from_millis(100),
+            || false,
+            || Some(Some(1)),
+        );
+        assert_eq!(got, LumeReadyOutcome::Exited(Some(1)));
+        assert!(start.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn deadline_elapsing_returns_timed_out() {
+        let got = wait_for_lume_health(
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            || false,
+            || None,
+        );
+        assert_eq!(got, LumeReadyOutcome::TimedOut);
+    }
+}
+
+#[cfg(test)]
+mod cloud_handoff_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct MockDaemon {
+        base_url: String,
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockDaemon {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn spawn_mock_daemon<F>(handler: F) -> MockDaemon
+    where
+        F: Fn(&str, &std::collections::HashMap<String, String>) -> (u16, String)
+            + Send
+            + Sync
+            + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut s) = stream else { break };
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let header_end = loop {
+                    match s.read(&mut tmp) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos);
+                            }
+                        }
+                    }
+                };
+                let Some(end) = header_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..end]);
+                let mut lines = head.split("\r\n");
+                let Some(req_line) = lines.next() else { continue };
+                let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let mut headers = std::collections::HashMap::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                let (status, body) = handler(&path, &headers);
+                let reason = if status == 200 { "OK" } else { "Error" };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        MockDaemon {
+            base_url: format!("http://{addr}"),
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    #[test]
+    fn write_local_models_prefers_host_env_over_catalog_and_omits_auth_in_fallback() {
+        let cloud_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_auth_on_fallback = Arc::new(AtomicBool::new(false));
+        let hits_bg = Arc::clone(&cloud_hits);
+        let auth_bg = Arc::clone(&saw_auth_on_fallback);
+
+        let srv = spawn_mock_daemon(move |path, headers| {
+            if path == "/api/tags" {
+                return (200, r#"{"models":[{"name":"qwen3.5:4b"}]}"#.to_string());
+            }
+            if path.starts_with("/cloud/tags") {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                if headers.contains_key("authorization") {
+                    auth_bg.store(true, Ordering::SeqCst);
+                }
+                return (200, r#"{"models":[{"name":"kimi-k2.5"}]}"#.to_string());
+            }
+            (404, "{}".to_string())
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut def: ProviderDef =
+            toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+        def.provider
+            .env_overrides
+            .insert("OLLAMA_HOST".into(), srv.base_url.clone());
+        def.provider.model.env_source = "N8_TEST_UNUSED_MODEL_SRC".into();
+        def.provider.model.default = None;
+
+        // Case 1: NEMESIS8_OLLAMA_CLOUD_MODELS override (custom test env name) skips /cloud/tags.
+        let env_name = "N8_TEST_ENTRY_CLOUD_HANDOFF_MODELS";
+        unsafe { std::env::set_var(env_name, "glm-5.2:cloud, gpt-oss:120b-cloud, qwen3.5:4b") };
+        def.provider.local_models = Some(nemesis8::provider_def::LocalModelsSpec {
+            file: None,
+            models_key: "provider.ollama.models".into(),
+            shape: "map".into(),
+            cloud_catalog_url: Some(format!("{}/cloud/tags", srv.base_url)),
+            cloud_models_env: Some(env_name.into()),
+            cloud_include_base_aliases: false,
+            ..Default::default()
+        });
+        write_local_models(&def.provider, dir.path()).unwrap();
+        unsafe { std::env::remove_var(env_name) };
+
+        assert_eq!(cloud_hits.load(Ordering::SeqCst), 0);
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(&def.provider.config_dir.filename)).unwrap(),
+        )
+        .unwrap();
+        let models = written["provider"]["ollama"]["models"].as_object().unwrap();
+        assert!(models.contains_key("qwen3.5:4b"));
+        assert!(models.contains_key("glm-5.2:cloud"));
+        assert!(models.contains_key("gpt-oss:120b-cloud"));
+
+        // Case 2: Fallback discovery inside container never touches any SSH host key (allow_host_key=false).
+        let fake_key = dir.path().join("id_ed25519");
+        std::fs::write(&fake_key, "not-read").unwrap();
+        def.provider.local_models = Some(nemesis8::provider_def::LocalModelsSpec {
+            file: None,
+            models_key: "provider.ollama.models".into(),
+            shape: "map".into(),
+            cloud_catalog_url: Some(format!("{}/cloud/tags", srv.base_url)),
+            cloud_auth_key_path: Some(fake_key.to_string_lossy().into_owned()),
+            cloud_api_key_env: Some(String::new()),
+            cloud_models_env: Some(String::new()),
+            cloud_include_base_aliases: false,
+            ..Default::default()
+        });
+        write_local_models(&def.provider, dir.path()).unwrap();
+        assert_eq!(cloud_hits.load(Ordering::SeqCst), 1);
+        assert!(!saw_auth_on_fallback.load(Ordering::SeqCst));
+        let written2: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(&def.provider.config_dir.filename)).unwrap(),
+        )
+        .unwrap();
+        let models2 = written2["provider"]["ollama"]["models"].as_object().unwrap();
+        assert!(models2.contains_key("qwen3.5:4b"));
+        assert!(models2.contains_key("kimi-k2.5:cloud"));
     }
 }

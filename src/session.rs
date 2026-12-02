@@ -156,7 +156,7 @@ fn collect_sessions(dir: &Path, sessions: &mut Vec<SessionInfo>) -> Result<()> {
                             .is_some_and(|n| n == d.parent.as_str()))
             }) {
                 let read = match decl.reader.as_str() {
-                    "opencode" => read_opencode_db_sessions(&path, &decl.provider, sessions),
+                    "opencode" => read_opencode_db_sessions(&path, sessions),
                     "hermes" => read_hermes_db_sessions(&path, &decl.provider, sessions),
                     other => {
                         tracing::warn!("unknown session_db_reader {other:?} for {}", decl.provider);
@@ -570,18 +570,27 @@ pub fn provider_session_db(
 /// poller can call it every tick.
 pub fn scan_db_session_ids(db_path: &Path, reader: &str, directory: Option<&str>) -> std::collections::HashSet<String> {
     let mut ids = std::collections::HashSet::new();
-    let sql = match reader {
-        "opencode" => "SELECT id, directory FROM session",
-        "hermes" => "SELECT id, cwd FROM sessions WHERE archived = 0",
-        _ => return ids,
-    };
+    if !matches!(reader, "opencode" | "hermes") {
+        return ids;
+    }
     let Ok(conn) = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) else {
         return ids;
     };
-    let Ok(mut stmt) = conn.prepare(sql) else { return ids };
+    if reader == "opencode" {
+        let want = directory.map(|dir| dir.trim_end_matches('/'));
+        return read_opencode_rows(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| {
+                want.is_none() || row.directory.as_deref().map(|dir| dir.trim_end_matches('/')) == want
+            })
+            .map(|row| row.id)
+            .collect();
+    }
+    let Ok(mut stmt) = conn.prepare("SELECT id, cwd FROM sessions WHERE archived = 0") else { return ids };
     let Ok(mut rows) = stmt.query([]) else { return ids };
     let want = directory.map(|d| d.trim_end_matches('/'));
     while let Ok(Some(row)) = rows.next() {
@@ -938,44 +947,138 @@ fn resolve_workspace_from_path(path: &Path) -> Option<String> {
     None
 }
 
-fn read_opencode_db_sessions(db_path: &Path, provider: &str, sessions: &mut Vec<SessionInfo>) -> Result<()> {
+pub(crate) fn sqlite_has_table(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
+struct OpenCodeRow {
+    id: String,
+    directory: Option<String>,
+    version: Option<String>,
+    updated: Option<i64>,
+    created: Option<i64>,
+}
+
+fn read_opencode_rows(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<OpenCodeRow>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut sessions = Vec::new();
+    for table in ["session_v2", "session"] {
+        if !sqlite_has_table(conn, table)? {
+            continue;
+        }
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, directory, version, time_updated, time_created FROM {table}"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            Ok(OpenCodeRow {
+                id: row.get(0)?,
+                directory: row.get(1)?,
+                version: row.get(2)?,
+                updated: row.get(3)?,
+                created: row.get(4)?,
+            })
+        })?;
+        for row in rows {
+            let row = row?;
+            // Prefer the migrated row even if it belongs to another workspace.
+            if seen.insert(row.id.clone()) {
+                sessions.push(row);
+            }
+        }
+    }
+    Ok(sessions)
+}
+
+fn opencode_provider(
+    version: Option<&str>,
+    configured: &[String],
+    has_oc1: bool,
+    has_oc2: bool,
+) -> &'static str {
+    let has_provider = |name| configured.iter().any(|provider| provider == name);
+    match (has_provider("opencode"), has_provider("opencode2")) {
+        (true, false) => return "opencode",
+        (false, true) => return "opencode2",
+        _ => {}
+    }
+    match (has_oc1, has_oc2) {
+        (true, false) => "opencode",
+        (false, true) => "opencode2",
+        _ if version.is_some_and(|value| value.trim().starts_with("2.")) => "opencode2",
+        _ => "opencode",
+    }
+}
+
+fn opencode_binaries() -> (bool, bool) {
+    static BINARIES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *BINARIES.get_or_init(|| {
+        use std::fs::Metadata;
+
+        let Some(path) = std::env::var_os("PATH") else {
+            return (false, false);
+        };
+        let executable = |metadata: Metadata| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            metadata.is_file()
+        };
+        let has_binary = |name: &str| {
+            #[cfg(windows)]
+            let extensions = [".exe", ".cmd", ".bat", ".com"];
+            #[cfg(not(windows))]
+            let extensions = [""];
+            std::env::split_paths(&path).any(|dir| {
+                extensions.iter().any(|ext| {
+                    dir.join(format!("{name}{ext}")).metadata().is_ok_and(executable)
+                })
+            })
+        };
+        (has_binary("opencode"), has_binary("opencode2"))
+    })
+}
+
+// BuildPrefs fills in a default provider list even when the file has no
+// providers key. Only an explicitly saved list should override row versions.
+fn configured_opencode_providers() -> Vec<String> {
+    let global = crate::paths::global_config_path();
+    let path = if global.is_file() { global } else { crate::paths::legacy_global_config_path() };
+    let Some(config) = std::fs::read_to_string(path).ok()
+        .and_then(|contents| toml::from_str::<toml::Table>(&contents).ok())
+    else {
+        return Vec::new();
+    };
+    config.get("providers").and_then(toml::Value::as_array)
+        .into_iter().flatten().filter_map(toml::Value::as_str)
+        .map(str::to_owned).collect()
+}
+
+fn read_opencode_db_sessions(db_path: &Path, sessions: &mut Vec<SessionInfo>) -> Result<()> {
     let conn = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    
-    let mut stmt = conn.prepare(
-        "SELECT id, directory, title, time_updated, time_created FROM session"
-    )?;
-    
     let index = load_workspace_index();
-    
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let directory: String = row.get(1)?;
-        let _title: Option<String> = row.get(2)?;
-        let time_updated: i64 = row.get(3)?;
-        let time_created: i64 = row.get(4)?;
-        
-        let modified = format_epoch_ms(time_updated);
-        let created = format_epoch_ms(time_created);
-        
-        // The db's `directory` is opencode's OWN record of where the session
-        // ran — per-container ground truth. It must beat the workspace index,
-        // which is written by racing host-side recorders polling a SHARED db:
-        // whichever n8 instance's recorder ticked first claimed every new
-        // opencode session for ITS workspace (observed: five /workspace/Nova3D
-        // sessions all labeled "navy" by a live navy pane's recorder). Index
-        // only as fallback when the directory can't be mapped to a host path.
-        let workspace = resolve_container_workspace(&directory)
-            .or_else(|| index.get(&id).cloned());
-        
+    let configured = configured_opencode_providers();
+    let (has_oc1, has_oc2) = opencode_binaries();
+
+    for row in read_opencode_rows(&conn)? {
+        // The provider's directory takes precedence over the shared-db index.
+        let workspace = row.directory.as_deref().and_then(resolve_container_workspace)
+            .or_else(|| index.get(&row.id).cloned());
+        let provider = opencode_provider(row.version.as_deref(), &configured, has_oc1, has_oc2);
         sessions.push(SessionInfo {
-            id,
+            id: row.id,
             path: db_path.to_string_lossy().to_string(),
-            created,
-            modified,
+            created: row.created.and_then(format_epoch_ms),
+            modified: row.updated.and_then(format_epoch_ms),
             size_bytes: 0,
             line_count: 0,
             workspace,
@@ -983,7 +1086,6 @@ fn read_opencode_db_sessions(db_path: &Path, provider: &str, sessions: &mut Vec<
             host: None,
         });
     }
-    
     Ok(())
 }
 
@@ -1229,6 +1331,59 @@ mod tests {
     }
 
     #[test]
+    fn opencode_attribution_prefers_the_available_provider() {
+        assert_eq!(opencode_provider(Some("1.19.6"), &[], false, false), "opencode");
+        assert_eq!(opencode_provider(Some(" 2.4.3 "), &[], true, true), "opencode2");
+        assert_eq!(opencode_provider(None, &[], false, true), "opencode2");
+        assert_eq!(opencode_provider(Some("2.4.3"), &[], true, false), "opencode");
+        assert_eq!(
+            opencode_provider(Some("1.19.6"), &["opencode2".into()], true, false),
+            "opencode2"
+        );
+        assert_eq!(
+            opencode_provider(Some("2.4.3"), &["opencode".into()], false, true),
+            "opencode"
+        );
+    }
+
+    #[test]
+    fn opencode_scan_and_listing_prefer_migrated_rows() {
+        let root = std::env::temp_dir().join(format!("n8-opencode-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("opencode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("opencode.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT, directory TEXT, title TEXT, version TEXT,
+                                      time_updated INTEGER, time_created INTEGER);
+             INSERT INTO session_v2 VALUES ('ses_moved', '/workspace/new', NULL, '2.4.3', NULL, NULL);",
+        ).unwrap();
+
+        let list = || {
+            let mut sessions = Vec::new();
+            collect_sessions(&root, &mut sessions).unwrap();
+            sessions
+        };
+        let fresh = list();
+        assert_eq!(fresh.len(), 1);
+        assert!(fresh[0].modified.is_none());
+        assert!(scan_db_session_ids(&db, "opencode", Some("/workspace/new/")).contains("ses_moved"));
+
+        conn.execute_batch(
+            "CREATE TABLE session AS SELECT * FROM session_v2 WHERE 0;
+             INSERT INTO session VALUES ('ses_moved', '/workspace/old', 'old', '1.19.6', 1000, 1000);
+             INSERT INTO session VALUES ('ses_legacy', '/workspace/old', 'legacy', '1.19.6', 1000, 1000);",
+        ).unwrap();
+        let old = scan_db_session_ids(&db, "opencode", Some("/workspace/old"));
+        assert_eq!(old, ["ses_legacy".to_string()].into_iter().collect());
+        let upgraded = list();
+        assert_eq!(upgraded.len(), 2);
+        assert!(upgraded.iter().find(|row| row.id == "ses_moved").unwrap().modified.is_none());
+        drop(conn);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn db_scan_reads_opencode_rows_for_one_directory() {
         let root = std::env::temp_dir().join("n8-scan-db-test");
         let _ = std::fs::remove_dir_all(&root);
@@ -1238,9 +1393,9 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&db).unwrap();
             conn.execute_batch(
-                "CREATE TABLE session (id TEXT, directory TEXT, title TEXT, time_updated INTEGER, time_created INTEGER);
-                 INSERT INTO session VALUES ('ses_aaaaaaaaaaaaaaaa', '/workspace/hyperia', 't', 1, 1);
-                 INSERT INTO session VALUES ('ses_bbbbbbbbbbbbbbbb', '/workspace/other', 't', 1, 1);",
+                "CREATE TABLE session (id TEXT, directory TEXT, title TEXT, version TEXT, time_updated INTEGER, time_created INTEGER);
+                 INSERT INTO session VALUES ('ses_aaaaaaaaaaaaaaaa', '/workspace/hyperia', 't', '1.19.6', 1, 1);
+                 INSERT INTO session VALUES ('ses_bbbbbbbbbbbbbbbb', '/workspace/other', 't', '1.19.6', 1, 1);",
             )
             .unwrap();
         }
@@ -1257,6 +1412,9 @@ mod tests {
         assert_eq!(mine.into_iter().collect::<Vec<_>>(), vec!["ses_aaaaaaaaaaaaaaaa".to_string()]);
         let all = scan_db_session_ids(&db, "opencode", None);
         assert_eq!(all.len(), 2);
+        let mut sessions = Vec::new();
+        collect_sessions(&root, &mut sessions).unwrap();
+        assert_eq!(sessions.len(), 2);
         assert!(scan_db_session_ids(&db, "unknown-reader", None).is_empty());
         assert!(scan_db_session_ids(&root.join("missing.db"), "opencode", None).is_empty());
         let _ = std::fs::remove_dir_all(&root);
