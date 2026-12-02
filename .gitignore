@@ -106,6 +106,9 @@ voice-outbox/
 .mcp-logs/
 
 # Local artifacts (not source)
+.nemesis8/
+.lume-index/
+.lumeignore
 .mcp.json.bak
 .antigravitycli/
 claude_brief_*.md

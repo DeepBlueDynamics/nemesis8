@@ -4619,6 +4619,76 @@ fn read_yes_no_default_yes() -> bool {
     answer
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum GitignoreConsentKey {
+    Accept,
+    Decline,
+    Interrupt,
+    Ignore,
+}
+
+fn classify_gitignore_consent_key(
+    code: crossterm::event::KeyCode,
+    modifiers: crossterm::event::KeyModifiers,
+) -> GitignoreConsentKey {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
+        return GitignoreConsentKey::Interrupt;
+    }
+    match code {
+        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => GitignoreConsentKey::Accept,
+        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => GitignoreConsentKey::Decline,
+        _ => GitignoreConsentKey::Ignore,
+    }
+}
+
+/// Interactive single-key `[Y/n]` prompt asking before editing `<workspace>/.gitignore`.
+/// Returns `None` when stdin is not a terminal or raw mode cannot be enabled, so
+/// non-interactive launches never alter `.gitignore`.
+fn prompt_gitignore_consent(workspace: &Path) -> Option<bool> {
+    use crossterm::event::{read, Event, KeyEventKind};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    if enable_raw_mode().is_err() {
+        return None;
+    }
+
+    print!(
+        "[nemesis8] Add .nemesis8/ (local Lume index & session logs) to {}/.gitignore? [Y/n] ",
+        workspace.display()
+    );
+    let _ = std::io::stdout().flush();
+
+    let answer = loop {
+        match read() {
+            Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => {
+                match classify_gitignore_consent_key(k.code, k.modifiers) {
+                    GitignoreConsentKey::Accept => break Some(true),
+                    GitignoreConsentKey::Decline => break Some(false),
+                    GitignoreConsentKey::Interrupt => {
+                        let _ = disable_raw_mode();
+                        println!("^C");
+                        std::process::exit(130);
+                    }
+                    GitignoreConsentKey::Ignore => continue,
+                }
+            }
+            Ok(_) => continue,
+            Err(_) => break None,
+        }
+    };
+    let _ = disable_raw_mode();
+    match answer {
+        Some(true) => println!("y"),
+        Some(false) => println!("n"),
+        None => println!(),
+    }
+    answer
+}
+
 /// codex), then launch `nemesis8-entry --interactive` with the session id.
 /// Consumes `docker` (dropped before the blocking run) and `config`.
 async fn run_resume(
@@ -4740,6 +4810,12 @@ async fn run_resume(
         cmd.push("--danger");
     }
     let args = nemesis8::docker::build_run_it_args(&image, &env, &host_config, privileged, &cmd, &session_name, true);
+    if ws_path.is_dir() {
+        nemesis8::lume_project::ensure_project_gitignore_consent_interactive(
+            &ws_path,
+            prompt_gitignore_consent,
+        );
+    }
     // Detached + attach so a terminal/Hyperia crash leaves the resumed agent
     // running (re-attachable) instead of killing it mid-session.
     let status = nemesis8::docker::spawn_detached_and_attach(&args, &session_name, &runtime)?;
@@ -5165,6 +5241,13 @@ fn run_interactive_recording(
         })
     };
 
+    let launch_ws = Path::new(host_ws);
+    if launch_ws.is_dir() {
+        nemesis8::lume_project::ensure_project_gitignore_consent_interactive(
+            launch_ws,
+            prompt_gitignore_consent,
+        );
+    }
     // Detached spawn + attach: the agent container outlives this terminal, so a
     // Hyperia/terminal crash can't kill the session mid-flight (it's re-attachable).
     let status = nemesis8::docker::spawn_detached_and_attach(args, name, runtime);
@@ -5675,5 +5758,56 @@ mod v029_10_slice_tests {
             format_session_osc(Some("sid;1\x1b"), "/ws/a;b\x07\n", "attach"),
             "\x1b]777;n8;session=sid1;workspace=/ws/ab;event=attach\x07"
         );
+    }
+}
+
+#[cfg(test)]
+mod lume_gitignore_prompt_tests {
+    use super::{classify_gitignore_consent_key, prompt_gitignore_consent, GitignoreConsentKey};
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use std::io::IsTerminal;
+
+    #[test]
+    fn consent_key_classification_matches_y_n_esc_enter_and_ctrl_c() {
+        assert_eq!(
+            classify_gitignore_consent_key(KeyCode::Char('y'), KeyModifiers::NONE),
+            GitignoreConsentKey::Accept
+        );
+        assert_eq!(
+            classify_gitignore_consent_key(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+            GitignoreConsentKey::Accept
+        );
+        assert_eq!(
+            classify_gitignore_consent_key(KeyCode::Enter, KeyModifiers::NONE),
+            GitignoreConsentKey::Accept
+        );
+        assert_eq!(
+            classify_gitignore_consent_key(KeyCode::Char('n'), KeyModifiers::NONE),
+            GitignoreConsentKey::Decline
+        );
+        assert_eq!(
+            classify_gitignore_consent_key(KeyCode::Char('N'), KeyModifiers::SHIFT),
+            GitignoreConsentKey::Decline
+        );
+        assert_eq!(
+            classify_gitignore_consent_key(KeyCode::Esc, KeyModifiers::NONE),
+            GitignoreConsentKey::Decline
+        );
+        assert_eq!(
+            classify_gitignore_consent_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            GitignoreConsentKey::Interrupt
+        );
+        assert_eq!(
+            classify_gitignore_consent_key(KeyCode::Char('x'), KeyModifiers::NONE),
+            GitignoreConsentKey::Ignore
+        );
+    }
+
+    #[test]
+    fn prompt_returns_none_without_terminal_and_keeps_gitignore_untouched() {
+        if !std::io::stdin().is_terminal() {
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(prompt_gitignore_consent(dir.path()), None);
+        }
     }
 }

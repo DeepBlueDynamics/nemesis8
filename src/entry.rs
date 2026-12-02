@@ -873,6 +873,7 @@ fn run_provider(def: &ProviderDef, prompt: Option<&str>, interactive: bool, dang
                 .current_dir(ws)
                 .status();
         }
+        nemesis8::lume_project::ensure_git_info_exclude_quiet(ws);
     }
 
     let mut cmd = Command::new(&spec.binary);
@@ -1095,6 +1096,13 @@ fn run_provider(def: &ProviderDef, prompt: Option<&str>, interactive: bool, dang
     // invocation to the monitor events file, which the OTLP tailer forwards to
     // lume TI's `docs` table — so the agent can ti_query / lume_search what it
     // has done (BASE rules 11–12). Stops with the run, like osc_poller above.
+    let lume_index_ctx: Option<(&'static str, nemesis8::lume_project::WorkspaceLumePaths)> =
+        Path::new("/usr/local/bin/lume").is_file().then(|| {
+            (
+                "/usr/local/bin/lume",
+                nemesis8::lume_project::prepare_workspace_lume(&container_ws),
+            )
+        });
     let tool_tailer = spawn_tool_tailer(
         spec.name.clone(),
         std::env::var("NEMESIS8_AGENT_ID").unwrap_or_else(|_| "nemesis8-agent".to_string()),
@@ -1102,6 +1110,9 @@ fn run_provider(def: &ProviderDef, prompt: Option<&str>, interactive: bool, dang
         session_db.clone(),
         sessions_before.clone(),
         container_ws.clone(),
+        session_id.clone(),
+        spec.hooks.clone(),
+        lume_index_ctx,
         osc_stop.clone(),
     );
 
@@ -2616,6 +2627,233 @@ fn spawn_monitor() {
 /// db-backed providers (opencode/hermes) are a follow-up. Returns `None` (does
 /// not spawn) when the provider has no JSONL tool dialect or no session dirs.
 /// Runs until `stop` is set — the caller trips it when the agent exits.
+fn sleep_or_stop(stop: &std::sync::atomic::AtomicBool, total: Duration) {
+    let step = Duration::from_millis(200);
+    let mut waited = Duration::ZERO;
+    while waited < total && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let chunk = step.min(total - waited);
+        std::thread::sleep(chunk);
+        waited += chunk;
+    }
+}
+
+struct LiveIndexDebouncer {
+    ctx: Option<(&'static str, nemesis8::lume_project::WorkspaceLumePaths)>,
+    dirty: bool,
+    last_index: std::time::Instant,
+}
+
+impl LiveIndexDebouncer {
+    fn new(ctx: Option<(&'static str, nemesis8::lume_project::WorkspaceLumePaths)>) -> Self {
+        Self {
+            ctx,
+            dirty: false,
+            last_index: std::time::Instant::now(),
+        }
+    }
+
+    fn note_synced(&mut self, changed: bool) {
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    fn maybe_reindex(&mut self, force_flush: bool) {
+        let Some((lume_bin, ref paths)) = self.ctx else {
+            return;
+        };
+        if !self.dirty {
+            return;
+        }
+        if !force_flush && self.last_index.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        match nemesis8::lume_project::run_locked_lume_index(lume_bin, paths, lume_log_stderr()) {
+            Ok(_) => {
+                self.dirty = false;
+                self.last_index = std::time::Instant::now();
+            }
+            Err(e) => {
+                elog!("[nemesis8-entry] background lume index failed: {e}");
+                self.last_index = std::time::Instant::now();
+            }
+        }
+    }
+}
+
+fn looks_like_uuid_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+/// Extract a canonical session id from a provider session file path (handling
+/// grok `<uuid>/chat_history.jsonl`, codex `rollout-...-<uuid>.jsonl`, omp/pi
+/// `<ts>_<uuid>.jsonl`, claude/agy `<uuid>.jsonl`/`.pb`, and short 8-hex ids).
+fn extract_file_session_id(path: &Path, canonical_file: Option<&str>) -> Option<String> {
+    let fname = path.file_name()?.to_str()?;
+    if let Some(canon) = canonical_file.filter(|c| !c.is_empty()) {
+        if fname == canon {
+            return path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .map(str::to_string);
+        }
+        return None;
+    }
+    if !(fname.ends_with(".jsonl") || fname.ends_with(".pb") || fname.ends_with(".db")) {
+        return None;
+    }
+    let stripped = fname
+        .trim_end_matches(".jsonl")
+        .trim_end_matches(".pb")
+        .trim_end_matches(".db");
+    if stripped.len() >= 36 {
+        let candidate = &stripped[stripped.len() - 36..];
+        if looks_like_uuid_str(candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    if let Some((_, short_id)) = stripped.rsplit_once('-') {
+        if short_id.len() == 8 && short_id.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(short_id.to_string());
+        }
+    }
+    if let Some((_, tail)) = stripped.rsplit_once('_') {
+        if nemesis8::session::looks_like_session_id(tail) {
+            return Some(tail.to_string());
+        }
+    }
+    (!stripped.is_empty()).then(|| stripped.to_string())
+}
+
+fn collect_session_files_sorted(dirs: &[PathBuf], max_depth: usize) -> Vec<(std::time::SystemTime, PathBuf)> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = dirs.iter().map(|d| (d.clone(), 0usize)).collect();
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if visited > 20_000 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ft.is_dir() {
+                // Skip nested subagent logs so we lock onto the top-level session transcript.
+                if path.file_name().and_then(|n| n.to_str()) == Some("subagents") {
+                    continue;
+                }
+                if depth < max_depth {
+                    stack.push((path, depth + 1));
+                }
+            } else if ft.is_file() {
+                if let Ok(m) = entry.metadata().and_then(|md| md.modified()) {
+                    out.push((m, path));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
+fn resolve_active_file_session(
+    dirs: &[PathBuf],
+    before: &std::collections::HashSet<String>,
+    resumed_session_id: Option<&str>,
+    canonical_file: Option<&str>,
+    legacy_fallback: bool,
+) -> Option<(String, PathBuf)> {
+    let files = collect_session_files_sorted(dirs, 8);
+    if let Some(rid) = resumed_session_id {
+        let mut partial: Option<(String, PathBuf)> = None;
+        let rid_lc = rid.to_lowercase();
+        for (_, path) in &files {
+            let Some(sid) = extract_file_session_id(path, canonical_file) else {
+                continue;
+            };
+            if sid == rid {
+                return Some((sid, path.clone()));
+            }
+            if partial.is_none() && rid.len() >= 4 {
+                let sid_lc = sid.to_lowercase();
+                if sid_lc.starts_with(&rid_lc) || sid_lc.ends_with(&rid_lc) {
+                    partial = Some((sid, path.clone()));
+                }
+            }
+        }
+        if partial.is_some() {
+            return partial;
+        }
+        return nemesis8::tool_events::newest_file(dirs, 8).map(|p| {
+            let sid = extract_file_session_id(&p, canonical_file).unwrap_or_else(|| rid.to_string());
+            (sid, p)
+        });
+    }
+
+    for (_, path) in &files {
+        let Some(sid) = extract_file_session_id(path, canonical_file) else {
+            continue;
+        };
+        if before.contains(&sid) {
+            continue;
+        }
+        let valid_id = canonical_file.is_some() || nemesis8::session::looks_like_session_id(&sid);
+        if valid_id {
+            return Some((sid, path.clone()));
+        }
+    }
+
+    if legacy_fallback && before.is_empty() {
+        return nemesis8::tool_events::newest_file(dirs, 8).map(|p| {
+            let sid = extract_file_session_id(&p, canonical_file).unwrap_or_else(|| {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string()
+            });
+            (sid, p)
+        });
+    }
+    None
+}
+
+fn find_sqlite_db_in_dirs(
+    dirs: &[PathBuf],
+    db_file: &str,
+    db_parent: &str,
+    db_reader: &str,
+) -> Option<(PathBuf, String)> {
+    if db_file.trim().is_empty() {
+        return None;
+    }
+    dirs.iter()
+        .map(|d| d.join(db_file))
+        .find(|p| {
+            p.is_file()
+                && (db_parent.is_empty()
+                    || p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str())
+                        == Some(db_parent))
+        })
+        .map(|p| (p, db_reader.to_string()))
+}
+
+/// Tail THIS container's own agent transcript to synthesize `tool_call` events
+/// into the monitor events file AND continuously export turns into
+/// `<workspace>/.nemesis8/sessions/` with debounced project `lume index` runs.
+/// Runs until `stop` is set, then performs one final flush before returning.
 fn spawn_tool_tailer(
     provider: String,
     agent_id: String,
@@ -2623,82 +2861,141 @@ fn spawn_tool_tailer(
     session_db: Option<(PathBuf, String)>,
     sessions_before: std::collections::HashSet<String>,
     container_ws: String,
+    resumed_session_id: Option<String>,
+    hooks: nemesis8::provider_def::HooksSpec,
+    lume_index_ctx: Option<(&'static str, nemesis8::lume_project::WorkspaceLumePaths)>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
     let events_file = std::env::var("NEMESIS8_EVENTS_FILE")
         .unwrap_or_else(|_| format!("/opt/nemesis8/.monitor/events.{agent_id}.jsonl"));
+    let sync_ws = lume_index_ctx
+        .as_ref()
+        .map(|(_, p)| p.workspace.clone())
+        .unwrap_or_else(|| PathBuf::from(&container_ws));
 
-    // ── JSONL transcript providers (claude/codex/grok/antigravity/omp/pi):
-    //    the agent appends to its active session file, so the newest file in
-    //    its session dirs is the one to tail. tool_transcript_path then applies
-    //    any provider redirect (e.g. antigravity → brain log). ──
-    if let Some(dialect) = nemesis8::tool_events::tool_dialect(&provider) {
-        if session_dirs.is_empty() {
-            return None;
-        }
-        let provider = provider.clone();
-        let agent_id = agent_id.clone();
-        let dirs = session_dirs.clone();
-        let events_file = events_file.clone();
-        let stop = stop.clone();
+    // ── SQLite-backed providers (opencode/opencode2/hermes): isolate THIS agent's
+    //    own session by resumed id or session-id diff against launch snapshot. ──
+    if session_db.is_some() || !hooks.session_db_file.trim().is_empty() {
+        let dirs = session_dirs;
+        let before = sessions_before;
+        let cws = container_ws;
+        let db = session_db;
+        let db_file = hooks.session_db_file;
+        let db_parent = hooks.session_db_parent;
+        let db_reader = hooks.session_db_reader;
         return Some(std::thread::spawn(move || {
             use std::sync::atomic::Ordering;
-            let mut tailer = nemesis8::tool_events::ToolCallTailer::new();
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                let Some(session_file) = nemesis8::tool_events::newest_file(&dirs, 8) else {
-                    continue;
-                };
-                let session_id = session_file
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let transcript = nemesis8::tool_events::tool_transcript_path(
-                    &provider,
-                    &session_file,
-                    &session_id,
-                );
-                let events = tailer.poll(&transcript, dialect, &agent_id);
-                append_tool_events(&events_file, &events);
-            }
-        }));
-    }
-
-    // ── SQLite-backed providers (opencode/hermes): tool calls are ROWS in a db
-    //    SHARED by every container on the bind-mount, so isolate THIS agent's
-    //    own session — the id that appears after launch, exactly the diff the
-    //    session-announce poller uses (preserves the per-agent scope). ──
-    if session_db.is_some() {
-        let dirs = session_dirs.clone();
-        let before = sessions_before.clone();
-        let cws = container_ws.clone();
-        let db = session_db.clone();
-        let agent_id = agent_id.clone();
-        let events_file = events_file.clone();
-        let stop = stop.clone();
-        return Some(std::thread::spawn(move || {
-            use std::sync::atomic::Ordering;
-            let Some((db_path, reader)) = db.clone() else {
-                return;
-            };
             let mut tailer = nemesis8::tool_events::SqliteToolTailer::new();
-            let mut session_id: Option<String> = None;
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_secs(3));
+            let mut debouncer = LiveIndexDebouncer::new(lume_index_ctx);
+            let mut session_id = resumed_session_id.clone();
+            let mut resolved_db = db;
+
+            let mut tick = |tailer: &mut nemesis8::tool_events::SqliteToolTailer,
+                            debouncer: &mut LiveIndexDebouncer| {
+                if resolved_db.is_none() {
+                    resolved_db = find_sqlite_db_in_dirs(&dirs, &db_file, &db_parent, &db_reader);
+                }
+                let Some((ref db_path, ref reader)) = resolved_db else {
+                    return;
+                };
                 if session_id.is_none() {
-                    let now = snapshot_session_ids(&dirs, db.as_ref(), &cws);
+                    let now = snapshot_session_ids(&dirs, resolved_db.as_ref(), &cws);
                     session_id = now
                         .difference(&before)
                         .find(|id| nemesis8::session::looks_like_session_id(id))
                         .cloned();
                 }
                 let Some(sid) = session_id.as_deref() else {
-                    continue;
+                    return;
                 };
-                let events = tailer.poll(&db_path, &reader, sid, &agent_id);
+                let events = tailer.poll(db_path, reader, sid, &agent_id);
                 append_tool_events(&events_file, &events);
+                match nemesis8::session_export::sync_active_session(
+                    &sync_ws,
+                    &provider,
+                    sid,
+                    None,
+                    Some((db_path.as_path(), reader.as_str())),
+                ) {
+                    Ok(changed) => debouncer.note_synced(changed),
+                    Err(e) => elog!("[nemesis8-entry] session export error ({provider}/{sid}): {e}"),
+                }
+            };
+
+            while !stop.load(Ordering::Relaxed) {
+                sleep_or_stop(&stop, Duration::from_secs(3));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                tick(&mut tailer, &mut debouncer);
+                debouncer.maybe_reindex(false);
             }
+            tick(&mut tailer, &mut debouncer);
+            debouncer.maybe_reindex(true);
+        }));
+    }
+
+    // ── File / JSONL transcript providers (claude/codex/grok/antigravity/omp/pi/sakana
+    //    and any session-capable JSONL provider even without a tool_dialect). ──
+    let dialect = nemesis8::tool_events::tool_dialect(&provider);
+    if (dialect.is_some() || hooks.supports_sessions) && !session_dirs.is_empty() {
+        let dirs = session_dirs;
+        let before = sessions_before;
+        let canonical_file = (!hooks.session_canonical_file.is_empty())
+            .then_some(hooks.session_canonical_file);
+        return Some(std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
+            let mut tailer = nemesis8::tool_events::ToolCallTailer::new();
+            let mut debouncer = LiveIndexDebouncer::new(lume_index_ctx);
+            let mut active: Option<(String, PathBuf)> = None;
+
+            let mut tick = |tailer: &mut nemesis8::tool_events::ToolCallTailer,
+                            debouncer: &mut LiveIndexDebouncer| {
+                if active.is_none() {
+                    active = resolve_active_file_session(
+                        &dirs,
+                        &before,
+                        resumed_session_id.as_deref(),
+                        canonical_file.as_deref(),
+                        dialect.is_some(),
+                    );
+                }
+                let Some((ref sid, ref session_file)) = active else {
+                    return;
+                };
+                let transcript = nemesis8::tool_events::tool_transcript_path(
+                    &provider,
+                    session_file,
+                    sid,
+                );
+                if let Some(d) = dialect {
+                    let events = tailer.poll(&transcript, d, &agent_id);
+                    append_tool_events(&events_file, &events);
+                }
+                if !before.contains(sid) || resumed_session_id.is_some() {
+                    match nemesis8::session_export::sync_active_session(
+                        &sync_ws,
+                        &provider,
+                        sid,
+                        Some(&transcript),
+                        None,
+                    ) {
+                        Ok(changed) => debouncer.note_synced(changed),
+                        Err(e) => elog!("[nemesis8-entry] session export error ({provider}/{sid}): {e}"),
+                    }
+                }
+            };
+
+            while !stop.load(Ordering::Relaxed) {
+                sleep_or_stop(&stop, Duration::from_secs(3));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                tick(&mut tailer, &mut debouncer);
+                debouncer.maybe_reindex(false);
+            }
+            tick(&mut tailer, &mut debouncer);
+            debouncer.maybe_reindex(true);
         }));
     }
 
@@ -2752,6 +3049,7 @@ struct PendingLume {
     child: std::process::Child,
     lume_bin: &'static str,
     ti_enabled: bool,
+    paths: nemesis8::lume_project::WorkspaceLumePaths,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2793,8 +3091,8 @@ where
 
 /// Spawn `lume serve` early in boot so its TI store open / WAL replay runs in
 /// parallel with config + MCP setup. Call [`finish_lume_startup`] before
-/// launching the agent CLI to await `:5863/health` and kick off `lume index`
-/// plus the OTLP tailer. Gated on `/usr/local/bin/lume` existing.
+/// launching the agent CLI to await `:5863/health`, backfill workspace sessions,
+/// kick off `lume index`, and start the OTLP tailer. Gated on `/usr/local/bin/lume`.
 fn spawn_lume() -> Option<PendingLume> {
     let lume_bin = "/usr/local/bin/lume";
     if !std::path::Path::new(lume_bin).is_file() {
@@ -2803,29 +3101,17 @@ fn spawn_lume() -> Option<PendingLume> {
 
     if let Err(e) = std::fs::create_dir_all("/opt/nemesis8/lume") {
         elog!("[nemesis8-entry] could not create lume dir: {e}");
-        return None;
+    }
+
+    let paths = nemesis8::lume_project::prepare_workspace_lume(&workspace_root());
+    if let Err(e) = std::fs::create_dir_all(&paths.serve_cwd) {
+        elog!(
+            "[nemesis8-entry] could not create project lume cwd {}: {e}",
+            paths.serve_cwd.display()
+        );
     }
 
     use std::process::Stdio;
-    // Lume's TI telemetry (`--ti-store` + the `--otlp` receiver) is ON by default
-    // again as of lume v0.15.3. v0.15.2's shard writer crashed `lume serve` at
-    // open ("invalid input: multiple distinct scalar values in a group") when a
-    // write batch held two differing values for one scalar field in the same time
-    // bucket — which our ~3s-batched monitor samples routinely produce — and the
-    // bad record poisoned the WAL so every later open crashed for EVERY container
-    // on the shared store. v0.15.3 collapses duplicate points on capture, commit
-    // AND WAL replay (so a poisoned store opens clean), so it's safe to run.
-    // Set NEMESIS8_LUME_TI=0 (or false) to fall back to search-only serve.
-    //
-    // The store path is PER-AGENT. /opt/nemesis8 is the shared bind-mount of the
-    // host data_home, so a fixed telemetry path put every container's `lume serve`
-    // on the same single-vessel WAL: the first agent stamped it with its vessel
-    // URN and every later container failed ingest with "WAL vessel URN mismatch",
-    // spewing the error into the agent's TUI even on a fresh start. Keying the
-    // store on NEMESIS8_AGENT_ID (the same string as the vessel URN) gives each
-    // agent its own WAL — mirrors the per-agent monitor events file below. Fleet
-    // aggregation is unaffected: it happens via the OTLP tailer push to the host
-    // gateway, not this container-local ingest store.
     let ti_enabled = std::env::var("NEMESIS8_LUME_TI")
         .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
         .unwrap_or(true);
@@ -2840,7 +3126,7 @@ fn spawn_lume() -> Option<PendingLume> {
     }
     match Command::new(lume_bin)
         .args(&serve_args)
-        .current_dir("/opt/nemesis8/lume")
+        .current_dir(&paths.serve_cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(lume_log_stderr())
@@ -2848,14 +3134,16 @@ fn spawn_lume() -> Option<PendingLume> {
     {
         Ok(child) => {
             elog!(
-                "[nemesis8-entry] lume serve started (pid={}, {})",
+                "[nemesis8-entry] lume serve started (pid={}, {}, cwd={})",
                 child.id(),
-                if ti_enabled { "TI telemetry on" } else { "search-only" }
+                if ti_enabled { "TI telemetry on" } else { "search-only" },
+                paths.serve_cwd.display()
             );
             Some(PendingLume {
                 child,
                 lume_bin,
                 ti_enabled,
+                paths,
             })
         }
         Err(e) => {
@@ -2866,14 +3154,9 @@ fn spawn_lume() -> Option<PendingLume> {
 }
 
 /// Wait for `lume serve` to accept HTTP requests on `127.0.0.1:5863/health`
-/// before the agent starts its MCP handshake, then launch background workspace
-/// indexing and (when TI is enabled) the OTLP tailer. Without this gate, a
-/// recycled container name whose TI store holds megabytes of prior WAL/shards
-/// on a Docker Desktop bind mount can take several seconds to open — causing
-/// agents that probe `http://127.0.0.1:5863/mcp` once at boot (e.g. opencode2)
-/// to hit `ECONNREFUSED` and mark `lume` permanently failed.
+/// before the agent starts its MCP handshake, then backfill prior workspace
+/// sessions, run locked project indexing, and start the OTLP tailer.
 fn finish_lume_startup(mut pending: PendingLume) {
-    use std::process::Stdio;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(250))
         .build()
@@ -2910,17 +3193,31 @@ fn finish_lume_startup(mut pending: PendingLume) {
     }
 
     let lume_bin = pending.lume_bin;
+    let paths = pending.paths;
     std::thread::spawn(move || {
-        let ws = std::env::var("NEMESIS8_WORKSPACE").unwrap_or_else(|_| "/workspace".to_string());
-        elog!("[nemesis8-entry] indexing workspace {ws} with lume in background");
-        match Command::new(lume_bin)
-            .args(["index", &ws])
-            .current_dir("/opt/nemesis8/lume")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(lume_log_stderr())
-            .status()
-        {
+        let ws = workspace_root();
+        let host_ws = std::env::var("NEMESIS8_HOST_WORKSPACE")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let backfilled = nemesis8::session_export::backfill_workspace_sessions(
+            Path::new(CODEX_HOME),
+            &paths.workspace,
+            host_ws.as_deref(),
+            &ws,
+            25,
+        );
+        if backfilled > 0 {
+            elog!(
+                "[nemesis8-entry] backfilled {backfilled} workspace session(s) into {}",
+                paths.workspace.display()
+            );
+        }
+        elog!(
+            "[nemesis8-entry] indexing workspace {} (db={}) with lume in background",
+            paths.workspace.display(),
+            paths.index_db.display()
+        );
+        match nemesis8::lume_project::run_locked_lume_index(lume_bin, &paths, lume_log_stderr()) {
             Ok(status) => {
                 elog!("[nemesis8-entry] lume index completed: {status}");
             }
@@ -3688,5 +3985,133 @@ mod cloud_handoff_tests {
         let models2 = written2["provider"]["ollama"]["models"].as_object().unwrap();
         assert!(models2.contains_key("qwen3.5:4b"));
         assert!(models2.contains_key("kimi-k2.5:cloud"));
+    }
+}
+
+#[cfg(test)]
+mod workspace_lume_export_tests {
+    use super::{
+        extract_file_session_id, resolve_active_file_session, LiveIndexDebouncer,
+    };
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    #[test]
+    fn extract_file_session_id_covers_codex_omp_claude_agy_and_grok() {
+        assert_eq!(
+            extract_file_session_id(
+                Path::new("/h/.codex/sessions/2026/rollout-2026-03-10T21-48-42-019cd9b9-3ed0-7860-80f9-ba500208bdde.jsonl"),
+                None,
+            )
+            .as_deref(),
+            Some("019cd9b9-3ed0-7860-80f9-ba500208bdde")
+        );
+        assert_eq!(
+            extract_file_session_id(
+                Path::new("/h/.omp/agent/sessions/--ws--/2026-08-25T10-00-00_019cd9b9-3ed0-7860-80f9-ba500208bdde.jsonl"),
+                None,
+            )
+            .as_deref(),
+            Some("019cd9b9-3ed0-7860-80f9-ba500208bdde")
+        );
+        assert_eq!(
+            extract_file_session_id(
+                Path::new("/h/.gemini/antigravity-cli/conversations/29f0caa1-dda9-41e5-91c3-f2176bd9bd6e.pb"),
+                None,
+            )
+            .as_deref(),
+            Some("29f0caa1-dda9-41e5-91c3-f2176bd9bd6e")
+        );
+        assert_eq!(
+            extract_file_session_id(
+                Path::new("/h/.grok/sessions/29f0caa1-dda9-41e5-91c3-f2176bd9bd6e/chat_history.jsonl"),
+                Some("chat_history.jsonl"),
+            )
+            .as_deref(),
+            Some("29f0caa1-dda9-41e5-91c3-f2176bd9bd6e")
+        );
+        assert_eq!(
+            extract_file_session_id(
+                Path::new("/h/.grok/sessions/prompt_history.jsonl"),
+                Some("chat_history.jsonl"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_active_file_session_skips_before_sessions_and_honors_resumed_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let subagents = proj.join("11111111-1111-1111-1111-111111111111/subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+
+        let old_id = "11111111-1111-1111-1111-111111111111";
+        let old_file = proj.join(format!("{old_id}.jsonl"));
+        std::fs::write(&old_file, "{}\n").unwrap();
+        std::fs::write(subagents.join("agent-deadbeef.jsonl"), "{}\n").unwrap();
+
+        let mut before = HashSet::new();
+        before.insert(old_id.to_string());
+
+        // Fresh launch must NOT hijack the pre-existing session from `before`.
+        assert!(resolve_active_file_session(&[dir.path().to_path_buf()], &before, None, None, true).is_none());
+
+        // Resumed launch finds `old_id` even when it is in `before`.
+        let (sid_res, path_res) =
+            resolve_active_file_session(&[dir.path().to_path_buf()], &before, Some(old_id), None, true)
+                .expect("resumed session found");
+        assert_eq!(sid_res, old_id);
+        assert_eq!(path_res, old_file);
+
+        // Fresh session appears later -> resolves the new session, ignoring subagents/.
+        let new_id = "22222222-2222-2222-2222-222222222222";
+        let new_file = proj.join(format!("{new_id}.jsonl"));
+        std::fs::write(&new_file, "{}\n").unwrap();
+        let (sid_new, path_new) =
+            resolve_active_file_session(&[dir.path().to_path_buf()], &before, None, None, true)
+                .expect("new session found");
+        assert_eq!(sid_new, new_id);
+        assert_eq!(path_new, new_file);
+    }
+
+    #[test]
+    fn live_index_debouncer_defers_until_interval_and_flushes_on_exit() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let tmp = tempfile::tempdir().unwrap();
+            let ws = tmp.path().join("ws");
+            std::fs::create_dir_all(ws.join(".nemesis8/state")).unwrap();
+            let log = tmp.path().join("invocations.log");
+            let script = tmp.path().join("mock-lume.sh");
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\necho \"$*\" >> {}\n", log.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let paths = nemesis8::lume_project::WorkspaceLumePaths {
+                workspace: ws.clone(),
+                serve_cwd: ws.join(".nemesis8"),
+                index_db: ws.join(".nemesis8/.lume-index"),
+                lock_file: ws.join(".nemesis8/state/lume-index.lock"),
+            };
+            let script_static: &'static str = Box::leak(script.to_string_lossy().into_owned().into_boxed_str());
+            let mut deb = LiveIndexDebouncer::new(Some((script_static, paths)));
+
+            deb.maybe_reindex(true);
+            assert!(!log.exists(), "clean debouncer must not index");
+
+            deb.note_synced(true);
+            deb.maybe_reindex(false);
+            assert!(!log.exists(), "must debounce within 10s window");
+
+            deb.maybe_reindex(true);
+            let logged = std::fs::read_to_string(&log).unwrap();
+            assert!(logged.contains("index --db"));
+            assert!(!ws.join(".nemesis8/state/lume-index.lock").exists());
+        }
     }
 }
