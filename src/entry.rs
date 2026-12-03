@@ -938,7 +938,16 @@ fn run_provider(def: &ProviderDef, prompt: Option<&str>, interactive: bool, dang
     // NOTE: env_source must NOT also live in [provider.env_overrides] — those
     // are applied via set_var above and would clobber the host-passed
     // selection before we read it here (issue #65).
-    if let Some(model) = resolve_launch_model(spec) {
+    let launch_model = resolve_launch_model(spec);
+    if let Some(ref model) = launch_model {
+        if let Err(reason) = nemesis8::provider_def::validate_explicit_credentialed_model_pick(
+            spec,
+            model,
+            |k| std::env::var(k).ok(),
+        ) {
+            elog!("[nemesis8-entry] ERROR: {reason}");
+            return 1;
+        }
         if should_pass_model_flag(spec, interactive) {
             if let Some(ref flag) = spec.model.flag {
                 cmd.arg(flag).arg(model);
@@ -946,7 +955,29 @@ fn run_provider(def: &ProviderDef, prompt: Option<&str>, interactive: bool, dang
         }
     }
 
-    // Prompt argument (only for non-resume modes)
+    let prepared_overlay = {
+        let existing = spec
+            .config_dir
+            .overlay_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|k| std::env::var(k).ok());
+        match prepare_provider_overlay(spec, launch_model.as_deref(), existing.as_deref(), |k| {
+            std::env::var(k).ok()
+        }) {
+            Ok(ov) => ov,
+            Err(e) => {
+                elog!("[nemesis8-entry] ERROR: {e}");
+                return 1;
+            }
+        }
+    };
+    if let Some(ref ov) = prepared_overlay {
+        for warn in &ov.warnings {
+            elog!("[nemesis8-entry] warning: {warn}");
+        }
+    }
     if session_id.is_none() {
         if let Some(p) = prompt {
             if !p.is_empty() {
@@ -970,7 +1001,9 @@ fn run_provider(def: &ProviderDef, prompt: Option<&str>, interactive: bool, dang
 
     cmd.current_dir(&workspace_root());
     cmd.envs(std::env::vars());
-
+    if let Some(ref ov) = prepared_overlay {
+        cmd.env(&ov.env_name, &ov.json);
+    }
     // Add user-installed MCP packages to PYTHONPATH so pip-installed deps are visible
     let mcp_packages = format!("{}/mcp-packages", CODEX_HOME);
     let pythonpath = std::env::var("PYTHONPATH").unwrap_or_default();
@@ -1244,6 +1277,23 @@ fn merge_json(target: &mut serde_json::Value, source: &serde_json::Value) {
     }
 }
 
+/// Recursively fill keys from `defaults` into `target` only where `target`
+/// doesn't already define them (objects recurse; user-owned values stay intact).
+fn merge_json_missing(target: &mut serde_json::Value, defaults: &serde_json::Value) {
+    if let (Some(t), Some(s)) = (target.as_object_mut(), defaults.as_object()) {
+        for (k, v) in s {
+            match t.get_mut(k) {
+                Some(existing) if existing.is_object() && v.is_object() => {
+                    merge_json_missing(existing, v);
+                }
+                Some(_) => {}
+                None => {
+                    t.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+}
 /// Set `value` at a JSON-pointer path (e.g. "/permissions/allow") in `doc`,
 /// creating intermediate objects as needed (serde_json's `pointer_mut` won't).
 fn set_json_pointer(doc: &mut serde_json::Value, pointer: &str, value: serde_json::Value) {
@@ -1472,10 +1522,98 @@ fn write_launch_model_to_config(spec: &ProviderSpec, provider_dir: &Path) -> any
         return Ok(());
     };
     let path = provider_dir.join(&spec.config_dir.filename);
-    let model = resolve_launch_model(spec);
+    // When overlay_env delivers the per-session config (opencode / opencode2),
+    // keep the shared config file free of `model` so concurrent containers never
+    // stomp each other's selection.
+    let uses_overlay = spec
+        .config_dir
+        .overlay_env
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let model = if uses_overlay {
+        None
+    } else {
+        resolve_launch_model(spec)
+    };
     apply_model_config_key(&path, &spec.config_dir.format, key, model.as_deref())
 }
 
+struct PreparedOverlay {
+    env_name: String,
+    json: String,
+    warnings: Vec<String>,
+}
+
+/// Build the per-process JSON overlay for `spec.config_dir.overlay_env`
+/// (OpenCode's `OPENCODE_CONFIG_CONTENT`), merging resolved credentialed
+/// provider blocks (with `{env:KEY}` refs only) and `model` selection onto any
+/// user-provided overlay JSON without clobbering user keys.
+fn prepare_provider_overlay<F>(
+    spec: &ProviderSpec,
+    launch_model: Option<&str>,
+    existing_raw: Option<&str>,
+    lookup: F,
+) -> anyhow::Result<Option<PreparedOverlay>>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(env_name) = spec
+        .config_dir
+        .overlay_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let mut doc = match existing_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let v: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|e| anyhow::anyhow!("{env_name} contains invalid JSON: {e}"))?;
+            if !v.is_object() {
+                anyhow::bail!("{env_name} must be a JSON object");
+            }
+            v
+        }
+        None => serde_json::json!({}),
+    };
+
+    let resolved = nemesis8::provider_def::resolve_credentialed_models(spec, lookup);
+    if !resolved.provider_blocks.is_empty() {
+        let generated = serde_json::json!({
+            "provider": serde_json::Value::Object(resolved.provider_blocks),
+        });
+        merge_json_missing(&mut doc, &generated);
+    }
+
+    if let Some(key) = spec
+        .model
+        .config_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        if let Some(m) = launch_model.map(str::trim).filter(|m| !m.is_empty()) {
+            let parts: Vec<&str> = key.split('.').filter(|p| !p.is_empty()).collect();
+            if !parts.is_empty() {
+                let pointer = format!("/{}", parts.join("/"));
+                set_json_pointer(&mut doc, &pointer, serde_json::Value::String(m.to_string()));
+            }
+        }
+    }
+
+    if doc.as_object().is_some_and(|o| o.is_empty()) {
+        return Ok(None);
+    }
+
+    Ok(Some(PreparedOverlay {
+        env_name: env_name.to_string(),
+        json: serde_json::to_string(&doc)?,
+        warnings: resolved.warnings,
+    }))
+}
 /// Whether the daemon can serve `model` — Ollama's `/api/show` answers 200 for
 /// both pulled models and cloud models (`<name>:cloud`) that `/api/tags` never
 /// lists, and 404 for unknown ones.
@@ -2012,8 +2150,21 @@ fn write_provider_config(def: &ProviderDef, ws_config: &Config, danger: bool) ->
         } else {
             serde_json::json!({})
         };
+        if !doc.is_object() {
+            doc = serde_json::json!({});
+        }
 
-        let new_doc: serde_json::Value = serde_json::from_str(&content)?;
+        let mut new_doc: serde_json::Value = serde_json::from_str(&content)?;
+        let servers = new_doc
+            .as_object_mut()
+            .and_then(|o| o.remove(&spec.config_dir.mcp_key))
+            .unwrap_or_else(|| serde_json::json!({}));
+
+        // Preserve generated config_defaults (after host_gateway_alias()
+        // resolution) without overwriting user-owned keys.
+        if spec.config_defaults.is_some() {
+            merge_json_missing(&mut doc, &new_doc);
+        }
 
         if !spec.config_dir.mcp_project_file.is_empty() {
             // Claude-style: the agent reads project MCP from <workspace>/<file>
@@ -2028,10 +2179,6 @@ fn write_provider_config(def: &ProviderDef, ws_config: &Config, danger: bool) ->
                 Ok(orig) => { let _ = std::fs::write(&bak, &orig); }
                 Err(_) => { let _ = std::fs::write(&bak, b""); }
             }
-            let servers = new_doc
-                .get(&spec.config_dir.mcp_key)
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
             let mut project_doc = serde_json::Map::new();
             project_doc.insert(spec.config_dir.mcp_key.clone(), servers);
             std::fs::write(
@@ -2044,8 +2191,8 @@ fn write_provider_config(def: &ProviderDef, ws_config: &Config, danger: bool) ->
                 spec.name,
                 mcp_path.display()
             );
-        } else if let Some(servers) = new_doc.get(&spec.config_dir.mcp_key) {
-            doc[&spec.config_dir.mcp_key] = servers.clone();
+        } else {
+            doc[&spec.config_dir.mcp_key] = servers;
         }
 
         if danger {
@@ -3757,6 +3904,134 @@ mod daemon_model_list_tests {
     }
 }
 
+#[cfg(test)]
+mod ergo_overlay_tests {
+    use super::*;
+
+    fn lookup_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    #[test]
+    fn json_write_provider_config_preserves_config_defaults_without_clobbering_user_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let mut def: ProviderDef = toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+        def.provider.config_dir.path = home.to_string_lossy().into_owned();
+        // Force OLLAMA_HOST to unreachable port so write_local_models exits fast cleanly.
+        def.provider
+            .env_overrides
+            .insert("OLLAMA_HOST".into(), "http://127.0.0.1:9".into());
+
+        // Seed stale model + user-owned keys (`theme`, custom `provider.anthropic`).
+        let cfg_path = home.join("opencode.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "theme": "gruvbox",
+                "model": "stale/previous-model",
+                "provider": {
+                    "anthropic": { "name": "Custom Anthropic" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.mcp_tools = vec!["hyperia".into()];
+        write_provider_config(&def, &config, true).unwrap();
+
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(written["$schema"], "https://opencode.ai/config.json");
+        assert_eq!(written["theme"], "gruvbox");
+        assert_eq!(written["permission"], "allow");
+        assert_eq!(written["provider"]["anthropic"]["name"], "Custom Anthropic");
+        assert_eq!(written["provider"]["ollama"]["name"], "Ollama (local)");
+        assert!(written["mcp"].is_object());
+        assert!(
+            written.get("model").is_none(),
+            "overlay_env provider must clear stale `model` from shared opencode.json"
+        );
+        assert!(written["provider"].get("bedrock-runtime").is_none());
+        assert!(written["provider"].get("boundless").is_none());
+    }
+
+    #[test]
+    fn overlay_isolates_regions_credentials_and_opencode2_model_pick() {
+        let oc1: ProviderDef = toml::from_str(include_str!("../providers/opencode.toml")).unwrap();
+        let oc2: ProviderDef = toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+
+        // No creds & no launch model -> no overlay env needed on 1.x or 2.x.
+        assert!(prepare_provider_overlay(&oc1.provider, None, None, |_| None)
+            .unwrap()
+            .is_none());
+        assert!(prepare_provider_overlay(&oc2.provider, None, None, |_| None)
+            .unwrap()
+            .is_none());
+
+        // Two concurrent sessions: EU vs US, different models + existing user overlay key.
+        let eu = prepare_provider_overlay(
+            &oc2.provider,
+            Some("bedrock-runtime/global.amazon.ergo-1.0"),
+            Some(r#"{"theme":"solarized"}"#),
+            lookup_from(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", "secret-eu"),
+                ("AWS_REGION", "eu-west-1"),
+            ]),
+        )
+        .unwrap()
+        .expect("eu overlay");
+        assert_eq!(eu.env_name, "OPENCODE_CONFIG_CONTENT");
+        assert!(!eu.json.contains("secret-eu"));
+        let eu_val: serde_json::Value = serde_json::from_str(&eu.json).unwrap();
+        assert_eq!(eu_val["theme"], "solarized");
+        assert_eq!(eu_val["model"], "bedrock-runtime/global.amazon.ergo-1.0");
+        assert_eq!(
+            eu_val["provider"]["bedrock-runtime"]["options"]["baseURL"],
+            "https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1"
+        );
+        assert_eq!(
+            eu_val["provider"]["bedrock-runtime"]["options"]["apiKey"],
+            "{env:AWS_BEARER_TOKEN_BEDROCK}"
+        );
+        assert!(eu_val["provider"]["bedrock-runtime"]["models"]
+            .get("us.amazon.ergo-1.0")
+            .is_none());
+
+        let us = prepare_provider_overlay(
+            &oc1.provider,
+            Some("bedrock-runtime/us.amazon.ergo-1.0"),
+            None,
+            lookup_from(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", "secret-us"),
+                ("AWS_REGION", "us-east-1"),
+            ]),
+        )
+        .unwrap()
+        .expect("us overlay");
+        let us_val: serde_json::Value = serde_json::from_str(&us.json).unwrap();
+        assert!(
+            us_val.get("model").is_none(),
+            "opencode 1.x uses --model flag and has no config_key"
+        );
+        assert_eq!(
+            us_val["provider"]["bedrock-runtime"]["options"]["baseURL"],
+            "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+        );
+        assert!(us_val["provider"]["bedrock-runtime"]["models"]
+            .get("us.amazon.ergo-1.0")
+            .is_some());
+    }
+}
 #[cfg(test)]
 mod lume_readiness_tests {
     use super::{wait_for_lume_health, LumeReadyOutcome};

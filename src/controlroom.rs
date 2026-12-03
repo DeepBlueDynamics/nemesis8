@@ -442,13 +442,17 @@ enum ConfigMode {
 }
 
 /// One model option from the /models endpoint.
-#[derive(Clone, serde::Deserialize)]
+#[derive(Clone, Default, serde::Deserialize)]
 pub struct ModelEntry {
     pub id: String,
     #[serde(default)]
     pub label: String,
+    /// True when synthesized from host-local credentials (never cached in
+    /// `models-cache.json` and omitted when targeting a remote host unless
+    /// the remote catalog itself advertises this model ID).
+    #[serde(default, skip_deserializing)]
+    pub local_only: bool,
 }
-
 /// A provider's model list from the /models endpoint.
 #[derive(Clone, Default, serde::Deserialize)]
 pub struct ProviderModels {
@@ -600,6 +604,7 @@ impl State {
     /// the model field then stays free-text (graceful degradation).
     fn model_options(&self) -> Vec<(String, String)> {
         let Some(m) = self.modal.as_ref() else { return Vec::new() };
+        let is_remote = m.host_idx > 0;
         let prov = self.providers.get(m.provider_idx).map(String::as_str).unwrap_or("");
         self.models
             .as_ref()
@@ -607,6 +612,7 @@ impl State {
             .map(|p| {
                 p.models
                     .iter()
+                    .filter(|e| !(is_remote && e.local_only))
                     .map(|e| {
                         let label = if e.label.is_empty() { e.id.clone() } else { e.label.clone() };
                         (e.id.clone(), label)
@@ -615,7 +621,6 @@ impl State {
             })
             .unwrap_or_default()
     }
-
     /// The provider's endpoint-suggested default model id, if known.
     fn model_default(&self) -> Option<String> {
         let m = self.modal.as_ref()?;
@@ -4006,6 +4011,7 @@ fn on_key(
                     KeyCode::Enter => {
                         m.host_idx = m.hdd_sel;
                         m.hdd_open = false;
+                        m.mdd_sel = 0;
                     }
                     _ => {}
                 }
@@ -4069,6 +4075,7 @@ fn on_key(
                         } else {
                             (m.host_idx + 1) % nh
                         };
+                        m.mdd_sel = 0;
                     }
                     MField::Provider => {
                         m.provider_idx = if matches!(code, KeyCode::Left) {
@@ -4827,6 +4834,7 @@ fn on_mouse(
                         if let Some(mm) = st.modal.as_mut() {
                             mm.host_idx = i;
                             mm.hdd_open = false;
+                            mm.mdd_sel = 0;
                         }
                     }
                     None => {
@@ -5648,6 +5656,70 @@ mod tests {
         let (loaded, _) = crate::config::Config::load_build_prefs_from(&path, None);
         assert_eq!(loaded, expected, "the click's save wrote exactly the modal's prefs");
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn model_options_hides_local_only_entries_for_remote_hosts() {
+        let mut st = build_test_state();
+        st.providers = vec!["opencode2".into()];
+        st.remotes = vec![RemoteHost {
+            name: "remote-mac".into(),
+            url: "https://remote.example:9801".into(),
+            token: None,
+        }];
+        let mut providers_map = std::collections::HashMap::new();
+        providers_map.insert(
+            "opencode2".into(),
+            ProviderModels {
+                ok: true,
+                default: None,
+                models: vec![
+                    ModelEntry {
+                        id: "ollama/glm-5:cloud".into(),
+                        label: "ollama/glm-5:cloud (cloud)".into(),
+                        local_only: false,
+                    },
+                    ModelEntry {
+                        id: "bedrock-runtime/global.amazon.ergo-1.0".into(),
+                        label: "bedrock-runtime/global.amazon.ergo-1.0 (Bedrock)".into(),
+                        local_only: false,
+                    },
+                    ModelEntry {
+                        id: "boundless/amazon/ergo".into(),
+                        label: "boundless/amazon/ergo (Boundless)".into(),
+                        local_only: true,
+                    },
+                ],
+            },
+        );
+        st.models = Some(ModelCatalog {
+            ttl_seconds: 3600,
+            providers: providers_map,
+        });
+        st.open_modal();
+
+        // Local host (`host_idx == 0`) sees both local-only and shared models.
+        let local_ids: Vec<String> = st.model_options().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            local_ids,
+            vec![
+                "ollama/glm-5:cloud",
+                "bedrock-runtime/global.amazon.ergo-1.0",
+                "boundless/amazon/ergo",
+            ]
+        );
+
+        // Remote host (`host_idx > 0`) keeps remote-advertised entries (`local_only: false`)
+        // and drops host-local credentialed entries (`local_only: true`).
+        st.modal.as_mut().unwrap().host_idx = 1;
+        let remote_ids: Vec<String> = st.model_options().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(
+            remote_ids,
+            vec![
+                "ollama/glm-5:cloud",
+                "bedrock-runtime/global.amazon.ergo-1.0",
+            ]
+        );
     }
 }
 

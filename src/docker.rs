@@ -2310,7 +2310,30 @@ impl DockerOps {
 
         env.push("CODEX_UNSAFE_ALLOW_NO_SANDBOX=1".to_string());
 
-        // Forward resolved Ollama cloud model ids (NEVER ~/.ollama/id_ed25519)
+        // Forward credentialed-model credentials (keychain > host env > [env])
+        // and non-secret backend settings (host env > [env]) ONLY for the
+        // selected provider, never globally across unrelated providers.
+        if let Some(def) = registry.get(&config.provider.0) {
+            let (cred_keys, setting_keys) = def.provider.credentialed_env_keys();
+            for key in cred_keys {
+                let val = crate::secrets::get(&key)
+                    .ok()
+                    .flatten()
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| std::env::var(&key).ok().filter(|v| !v.trim().is_empty()));
+                if let Some(val) = val {
+                    env.push(format!("{key}={val}"));
+                }
+            }
+            for key in setting_keys {
+                if let Some(val) = std::env::var(&key).ok().filter(|v| !v.trim().is_empty()) {
+                    env.push(format!("{key}={val}"));
+                }
+            }
+        }
+
+        let host_reasoning_summaries = std::env::var("NEMESIS8_SESSION_REASONING_SUMMARIES").ok();
+        Self::apply_reasoning_summary_env(&mut env, config, host_reasoning_summaries.as_deref());
         // when the provider declares a cloud catalog and cloud is enabled.
         if !crate::provider_def::ollama_cloud_disabled() {
             if let Some(def) = registry.get(&config.provider.0) {
@@ -2352,6 +2375,25 @@ impl DockerOps {
         env.push("XDG_CONFIG_HOME=/opt/nemesis8".to_string());
 
         env
+    }
+
+    /// Forward host reasoning-summary opt-out (`export_reasoning_summaries = false`)
+    /// unless an explicit `NEMESIS8_SESSION_REASONING_SUMMARIES` value already exists
+    /// on the host environment or in `[env]`.
+    pub(crate) fn apply_reasoning_summary_env(
+        env: &mut Vec<String>,
+        config: &Config,
+        host_explicit: Option<&str>,
+    ) {
+        if let Some(explicit) = host_explicit.filter(|v| !v.trim().is_empty()) {
+            env.push(format!("NEMESIS8_SESSION_REASONING_SUMMARIES={explicit}"));
+        } else if config.export_reasoning_summaries == Some(false)
+            && !env
+                .iter()
+                .any(|e| e.starts_with("NEMESIS8_SESSION_REASONING_SUMMARIES="))
+        {
+            env.push("NEMESIS8_SESSION_REASONING_SUMMARIES=0".to_string());
+        }
     }
 
     pub fn build_host_config(
@@ -3698,7 +3740,151 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod credentialed_env_tests {
+    use super::*;
 
+    fn last_env_val<'a>(env: &'a [String], key: &str) -> Option<&'a str> {
+        let prefix = format!("{key}=");
+        env.iter()
+            .rev()
+            .find_map(|entry| entry.strip_prefix(&prefix))
+    }
+
+    #[test]
+    fn build_env_forwards_credentialed_vars_only_for_selected_provider() {
+        let providers_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("providers");
+        let prev_prov = std::env::var_os("NEMESIS8_PROVIDERS_DIR");
+        let prev_bedrock = std::env::var_os("AWS_BEARER_TOKEN_BEDROCK");
+        let prev_boundless = std::env::var_os("BOUNDLESS_API_KEY");
+        let prev_br_reg = std::env::var_os("AWS_BEDROCK_REGION");
+        let prev_reg = std::env::var_os("AWS_REGION");
+        let prev_max = std::env::var_os("NEMESIS8_BEDROCK_ERGO_MAX_OUTPUT_TOKENS");
+
+        unsafe {
+            std::env::set_var("NEMESIS8_PROVIDERS_DIR", &providers_dir);
+            std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "host-bedrock-tok");
+            std::env::set_var("BOUNDLESS_API_KEY", "host-boundless-tok");
+            std::env::set_var("AWS_BEDROCK_REGION", "eu-west-1");
+            std::env::set_var("AWS_REGION", "us-east-1");
+            std::env::set_var("NEMESIS8_BEDROCK_ERGO_MAX_OUTPUT_TOKENS", "65536");
+        }
+
+        let docker = DockerOps::stub();
+
+        // Unrelated provider (`codex`) must not receive opencode/Ergo credentials or settings.
+        let mut codex_cfg = Config::default();
+        codex_cfg.provider = crate::config::Provider("codex".into());
+        let codex_env = docker.build_env(&codex_cfg, false, None, None, None);
+        for key in [
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "BOUNDLESS_API_KEY",
+            "AWS_BEDROCK_REGION",
+            "AWS_REGION",
+            "NEMESIS8_BEDROCK_ERGO_MAX_OUTPUT_TOKENS",
+        ] {
+            assert_eq!(last_env_val(&codex_env, key), None, "codex must not receive {key}");
+        }
+
+        // Selected `opencode` and `opencode2` receive credentials + non-secret settings,
+        // with host env winning over workspace [env].
+        for prov in ["opencode", "opencode2"] {
+            let mut cfg = Config::default();
+            cfg.provider = crate::config::Provider(prov.into());
+            cfg.env
+                .vars
+                .insert("AWS_BEARER_TOKEN_BEDROCK".into(), "ws-bedrock-tok".into());
+            cfg.env
+                .vars
+                .insert("AWS_BEDROCK_REGION".into(), "us-west-1".into());
+            let env = docker.build_env(&cfg, false, None, None, None);
+            assert_eq!(last_env_val(&env, "AWS_BEARER_TOKEN_BEDROCK"), Some("host-bedrock-tok"));
+            assert_eq!(last_env_val(&env, "BOUNDLESS_API_KEY"), Some("host-boundless-tok"));
+            assert_eq!(last_env_val(&env, "AWS_BEDROCK_REGION"), Some("eu-west-1"));
+            assert_eq!(last_env_val(&env, "AWS_REGION"), Some("us-east-1"));
+            assert_eq!(last_env_val(&env, "NEMESIS8_BEDROCK_ERGO_MAX_OUTPUT_TOKENS"), Some("65536"));
+        }
+
+        // Empty/whitespace host env does not clobber workspace [env].
+        unsafe {
+            std::env::set_var("AWS_BEARER_TOKEN_BEDROCK", "   ");
+            std::env::set_var("AWS_BEDROCK_REGION", "");
+        }
+        let mut ws_cfg = Config::default();
+        ws_cfg.provider = crate::config::Provider("opencode2".into());
+        ws_cfg
+            .env
+            .vars
+            .insert("AWS_BEARER_TOKEN_BEDROCK".into(), "ws-only-bedrock".into());
+        ws_cfg
+            .env
+            .vars
+            .insert("AWS_BEDROCK_REGION".into(), "us-east-2".into());
+        let ws_env = docker.build_env(&ws_cfg, false, None, None, None);
+        assert_eq!(last_env_val(&ws_env, "AWS_BEARER_TOKEN_BEDROCK"), Some("ws-only-bedrock"));
+        assert_eq!(last_env_val(&ws_env, "AWS_BEDROCK_REGION"), Some("us-east-2"));
+
+        let restore = |k: &str, v: Option<std::ffi::OsString>| unsafe {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        };
+        restore("NEMESIS8_PROVIDERS_DIR", prev_prov);
+        restore("AWS_BEARER_TOKEN_BEDROCK", prev_bedrock);
+        restore("BOUNDLESS_API_KEY", prev_boundless);
+        restore("AWS_BEDROCK_REGION", prev_br_reg);
+        restore("AWS_REGION", prev_reg);
+        restore("NEMESIS8_BEDROCK_ERGO_MAX_OUTPUT_TOKENS", prev_max);
+    }
+
+    #[test]
+    fn build_env_forwards_reasoning_summary_opt_out_unless_explicitly_set() {
+        // Default (`None`) and explicit `Some(true)` omit the env var (entry defaults enabled).
+        let default_cfg = Config::default();
+        let mut default_env = default_cfg.container_env();
+        DockerOps::apply_reasoning_summary_env(&mut default_env, &default_cfg, None);
+        assert_eq!(last_env_val(&default_env, "NEMESIS8_SESSION_REASONING_SUMMARIES"), None);
+
+        let mut on_cfg = Config::default();
+        on_cfg.export_reasoning_summaries = Some(true);
+        let mut on_env = on_cfg.container_env();
+        DockerOps::apply_reasoning_summary_env(&mut on_env, &on_cfg, None);
+        assert_eq!(last_env_val(&on_env, "NEMESIS8_SESSION_REASONING_SUMMARIES"), None);
+
+        // `Some(false)` forwards `=0` when not explicitly overridden (including blank host env).
+        let mut off_cfg = Config::default();
+        off_cfg.export_reasoning_summaries = Some(false);
+        let mut off_env = off_cfg.container_env();
+        DockerOps::apply_reasoning_summary_env(&mut off_env, &off_cfg, Some("   "));
+        assert_eq!(
+            last_env_val(&off_env, "NEMESIS8_SESSION_REASONING_SUMMARIES"),
+            Some("0")
+        );
+
+        // Workspace `[env]` explicit override wins (we don't clobber with `=0`).
+        let mut ws_override = Config::default();
+        ws_override.export_reasoning_summaries = Some(false);
+        ws_override
+            .env
+            .vars
+            .insert("NEMESIS8_SESSION_REASONING_SUMMARIES".into(), "1".into());
+        let mut ws_env = ws_override.container_env();
+        DockerOps::apply_reasoning_summary_env(&mut ws_env, &ws_override, None);
+        assert_eq!(
+            last_env_val(&ws_env, "NEMESIS8_SESSION_REASONING_SUMMARIES"),
+            Some("1")
+        );
+
+        // Host env explicit override also wins over `Some(false)`.
+        let mut host_env = off_cfg.container_env();
+        DockerOps::apply_reasoning_summary_env(&mut host_env, &off_cfg, Some("1"));
+        assert_eq!(
+            last_env_val(&host_env, "NEMESIS8_SESSION_REASONING_SUMMARIES"),
+            Some("1")
+        );
+    }
+}
 /// Format an OSC 777 session announcement (`ESC ] 777 ; n8 ; session=... ; workspace=... ; event=... BEL`),
 /// stripping `;` and control characters from values so `;` stays an unambiguous field delimiter.
 pub fn format_session_osc(session_id: Option<&str>, workspace: &str, event: &str) -> String {

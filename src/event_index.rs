@@ -9,7 +9,7 @@
 //! with no changes here. Backed by a bounded ring (newest-wins) so a long-running
 //! agent can't grow it without limit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
 /// One indexed event: the original JSON plus the extracted facets used for
@@ -68,21 +68,20 @@ pub const DEFAULT_LIMIT: usize = 500;
 
 /// A bounded, newest-wins index of monitor events.
 pub struct EventIndex {
-    events: Vec<IndexedEvent>,
+    events: VecDeque<IndexedEvent>,
     cap: usize,
 }
 
 impl EventIndex {
     pub fn new(cap: usize) -> Self {
-        Self { events: Vec::new(), cap: cap.max(1) }
+        Self { events: VecDeque::new(), cap: cap.max(1) }
     }
 
     /// Ingest a parsed event JSON value, evicting the oldest if over capacity.
     pub fn ingest_value(&mut self, v: serde_json::Value) {
-        self.events.push(IndexedEvent::from_value(v));
-        if self.events.len() > self.cap {
-            let overflow = self.events.len() - self.cap;
-            self.events.drain(0..overflow);
+        self.events.push_back(IndexedEvent::from_value(v));
+        while self.events.len() > self.cap {
+            self.events.pop_front();
         }
     }
 
@@ -135,12 +134,11 @@ impl EventIndex {
                 continue;
             }
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                self.events.push(IndexedEvent::from_value(v));
+                self.events.push_back(IndexedEvent::from_value(v));
+                while self.events.len() > self.cap {
+                    self.events.pop_front();
+                }
             }
-        }
-        if self.events.len() > self.cap {
-            let overflow = self.events.len() - self.cap;
-            self.events.drain(0..overflow);
         }
         Ok(())
     }
@@ -358,5 +356,24 @@ mod tests {
         assert!(!i.ingest_line("not json"));
         assert!(!i.ingest_line(""));
         assert_eq!(i.len(), 1);
+    }
+
+    #[test]
+    fn vecdeque_ring_evicts_at_scale_and_preserves_arrival_order() {
+        let mut i = EventIndex::new(128);
+        for seq in 0..20_000u64 {
+            i.ingest_value(json!({
+                "kind": "metric",
+                "ts": seq / 4,
+                "seq": seq,
+                "agent_id": "n8-fast-fox"
+            }));
+        }
+        assert_eq!(i.len(), 128);
+        let hits = i.query(&EventQuery { limit: 128, ..Default::default() });
+        assert_eq!(hits.len(), 128);
+        assert_eq!(hits[0].raw["seq"], 19_996, "equal-ts group keeps arrival order within newest ts");
+        assert_eq!(hits[3].raw["seq"], 19_999);
+        assert!(hits.iter().all(|e| e.raw["seq"].as_u64().unwrap() >= 20_000 - 128));
     }
 }
