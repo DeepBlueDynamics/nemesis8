@@ -628,6 +628,7 @@ async fn main() -> Result<()> {
         }
 
         Command::Run { prompt } => {
+            validate_host_launch_model(&config, cli.model.as_deref())?;
             ensure_image(&docker, &config).await?;
             let ws = workspace.to_string_lossy();
             docker
@@ -644,8 +645,8 @@ async fn main() -> Result<()> {
         }
 
         Command::Interactive => {
+            validate_host_launch_model(&config, cli.model.as_deref())?;
             ensure_image(&docker, &config).await?;
-
             // Pre-flight: provider-declared host auth check (TOML
             // [provider.login.preflight]) — fail with the provider's hint here
             // instead of cryptically inside the container.
@@ -4139,8 +4140,9 @@ async fn run_home(
     // so opening the modal never blocks and repeat opens don't re-hit the
     // endpoint. Degrades silently — no catalog → model field stays free-text.
     let (models_tx, models_rx) = std::sync::mpsc::channel();
+    let ws_env = config.env.vars.clone();
     tokio::spawn(async move {
-        if let Some(cat) = fetch_model_catalog().await {
+        if let Some(cat) = fetch_model_catalog(&ws_env).await {
             let _ = models_tx.send(cat);
         }
     });
@@ -4433,6 +4435,7 @@ async fn run_new_interactive(
     model: Option<&str>,
     workspace: &std::path::Path,
 ) -> Result<()> {
+    validate_host_launch_model(&config, model)?;
     ensure_image(&docker, &config).await?;
     let ws = workspace.to_string_lossy();
     let mut env = docker.build_env(&config, danger, model, None, Some(&ws));
@@ -4785,6 +4788,8 @@ async fn run_resume(
         }
     }
 
+    validate_host_launch_model(&config, model)?;
+
     println!("Resuming session: {} (workspace: {})", info.id, ws_path.to_string_lossy());
     let runtime = docker.runtime_binary.clone();
     if let Ok(Some(container)) = docker.find_container_by_session(&info.id).await {
@@ -5014,6 +5019,7 @@ fn build_daemon_model_entries(
         .map(|n| ModelEntry {
             label: format!("{prefix}{n} (local)"),
             id: format!("{prefix}{n}"),
+            local_only: false,
         })
         .collect();
     if let Some(cloud_ids) = cloud {
@@ -5023,18 +5029,130 @@ fn build_daemon_model_entries(
         out.extend(extra.into_iter().map(|c| ModelEntry {
             label: format!("{prefix}{c} (cloud)"),
             id: format!("{prefix}{c}"),
+            local_only: false,
         }));
     }
     out
 }
 
+/// Merge local daemon models and resolved credentialed hosted models into a
+/// provider's catalog entry, preserving remote entries, deduplicating by ID,
+/// and marking credentialed models `local_only` unless the remote catalog
+/// already advertises the same ID. Returns true if anything was added.
+fn merge_provider_model_entries<F>(
+    cat: &mut nemesis8::controlroom::ModelCatalog,
+    provider_name: &str,
+    spec: &nemesis8::provider_def::ProviderSpec,
+    daemon_entries: Vec<nemesis8::controlroom::ModelEntry>,
+    lookup: F,
+) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    use nemesis8::controlroom::ModelEntry;
+    use std::collections::HashSet;
+
+    let resolved_cred = nemesis8::provider_def::resolve_credentialed_models(spec, lookup);
+    if daemon_entries.is_empty() && resolved_cred.picker_entries.is_empty() {
+        return false;
+    }
+
+    let existing_remote = cat
+        .providers
+        .get(provider_name)
+        .map(|p| p.models.clone())
+        .unwrap_or_default();
+    let remote_ids: HashSet<String> = existing_remote.iter().map(|m| m.id.clone()).collect();
+
+    let mut merged: Vec<ModelEntry> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for e in daemon_entries {
+        if seen.insert(e.id.clone()) {
+            merged.push(e);
+        }
+    }
+
+    for cred in resolved_cred.picker_entries {
+        if seen.insert(cred.id.clone()) {
+            merged.push(ModelEntry {
+                local_only: !remote_ids.contains(&cred.id),
+                id: cred.id,
+                label: cred.label,
+            });
+        }
+    }
+
+    for remote in existing_remote {
+        if seen.insert(remote.id.clone()) {
+            merged.push(remote);
+        }
+    }
+
+    let entry = cat.providers.entry(provider_name.to_string()).or_default();
+    entry.models = merged;
+    entry.ok = true;
+    true
+}
+
+fn resolve_host_launch_model(
+    spec: &nemesis8::provider_def::ProviderSpec,
+    cli_model: Option<&str>,
+    workspace_env: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let non_empty = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    if let Some(m) = cli_model.and_then(non_empty) {
+        return Some(m);
+    }
+    if let Some(m) = std::env::var(&spec.model.env_source)
+        .ok()
+        .and_then(|s| non_empty(&s))
+        .or_else(|| workspace_env.get(&spec.model.env_source).and_then(|s| non_empty(s)))
+    {
+        return Some(m);
+    }
+    let provider_scoped = format!(
+        "{}_DEFAULT_MODEL",
+        spec.name
+            .to_uppercase()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+    );
+    if let Some(m) = std::env::var(&provider_scoped)
+        .ok()
+        .and_then(|s| non_empty(&s))
+        .or_else(|| workspace_env.get(&provider_scoped).and_then(|s| non_empty(s)))
+    {
+        return Some(m);
+    }
+    spec.model.default.as_deref().and_then(non_empty)
+}
+
+fn validate_host_launch_model(config: &Config, cli_model: Option<&str>) -> Result<()> {
+    let registry = nemesis8::provider_registry::ProviderRegistry::load();
+    let Some(def) = registry.get(&config.provider.0) else {
+        return Ok(());
+    };
+    let Some(chosen) = resolve_host_launch_model(&def.provider, cli_model, &config.env.vars) else {
+        return Ok(());
+    };
+    nemesis8::provider_def::validate_explicit_credentialed_model_pick(
+        &def.provider,
+        &chosen,
+        |k| nemesis8::provider_def::host_credentialed_env_lookup(&def.provider, k, &config.env.vars),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 /// Fetch the model catalog for the new-session pulldown, then augment any
-/// provider declaring `local_daemon_env` with its local daemon's downloaded
-/// models — listed FIRST (`(local)`), followed by any declared Ollama cloud
-/// passthrough models (`(cloud)`), prefixed per `local_daemon_model_prefix`
-/// (e.g. opencode / opencode2 → `ollama/<model>`). Data-driven: no provider
-/// names are hardcoded here. Degrades silently if the daemon is down.
-async fn fetch_model_catalog() -> Option<nemesis8::controlroom::ModelCatalog> {
+/// provider declaring `local_daemon_env` (Ollama `(local)` + `(cloud)`) and/or
+/// `credentialed_models` (independent of whether Ollama or the remote catalog
+/// is available). Credential-derived entries stay out of `models-cache.json`.
+async fn fetch_model_catalog(
+    workspace_env: &std::collections::HashMap<String, String>,
+) -> Option<nemesis8::controlroom::ModelCatalog> {
     let mut cat = fetch_model_catalog_raw().await.unwrap_or_default();
     let mut has_any = !cat.providers.is_empty();
     let cloud_off = nemesis8::provider_def::ollama_cloud_disabled();
@@ -5044,52 +5162,56 @@ async fn fetch_model_catalog() -> Option<nemesis8::controlroom::ModelCatalog> {
     let registry = nemesis8::provider_registry::ProviderRegistry::load();
     for name in registry.names() {
         let Some(def) = registry.get(name) else { continue };
-        if def.provider.model.local_daemon_env.is_none() {
-            continue;
-        }
-        let base = nemesis8::provider_def::daemon_base_url_for_spec(&def.provider, false);
-        let prefix = def.provider.model.local_daemon_model_prefix.clone().unwrap_or_default();
+        let daemon_entries = if def.provider.model.local_daemon_env.is_some() {
+            let base = nemesis8::provider_def::daemon_base_url_for_spec(&def.provider, false);
+            let prefix = def
+                .provider
+                .model
+                .local_daemon_model_prefix
+                .clone()
+                .unwrap_or_default();
 
-        if let Some(names) = fetch_local_daemon_models(&base).await {
-            let cloud_key = (!cloud_off)
-                .then(|| {
-                    def.provider.local_models.as_ref().and_then(|lm| {
-                        let url = lm.resolved_cloud_catalog_url()?.to_string();
-                        let cap = lm
-                            .resolved_cloud_required_capability()
-                            .unwrap_or("")
-                            .to_string();
-                        Some((url, base.clone(), cap, lm.cloud_include_base_aliases))
+            if let Some(names) = fetch_local_daemon_models(&base).await {
+                let cloud_key = (!cloud_off)
+                    .then(|| {
+                        def.provider.local_models.as_ref().and_then(|lm| {
+                            let url = lm.resolved_cloud_catalog_url()?.to_string();
+                            let cap = lm
+                                .resolved_cloud_required_capability()
+                                .unwrap_or("")
+                                .to_string();
+                            Some((url, base.clone(), cap, lm.cloud_include_base_aliases))
+                        })
                     })
-                })
-                .flatten();
-            let cloud_models = if let Some(key) = cloud_key {
-                if !cloud_cache.contains_key(&key) {
-                    let fetched = fetch_cloud_daemon_models_for_provider(&def.provider, &base).await;
-                    cloud_cache.insert(key.clone(), fetched);
-                }
-                cloud_cache.get(&key).and_then(|v| v.as_deref())
-            } else {
-                None
-            };
+                    .flatten();
+                let cloud_models = if let Some(key) = cloud_key {
+                    if !cloud_cache.contains_key(&key) {
+                        let fetched =
+                            fetch_cloud_daemon_models_for_provider(&def.provider, &base).await;
+                        cloud_cache.insert(key.clone(), fetched);
+                    }
+                    cloud_cache.get(&key).and_then(|v| v.as_deref())
+                } else {
+                    None
+                };
 
-            let daemon_entries = build_daemon_model_entries(&prefix, names, cloud_models);
-            if daemon_entries.is_empty() {
-                continue;
+                build_daemon_model_entries(&prefix, names, cloud_models)
+            } else {
+                Vec::new()
             }
-            let entry = cat.providers.entry(name.to_string()).or_default();
-            // Local + cloud daemon models first, then any models the server endpoint returned.
-            let mut merged = daemon_entries;
-            merged.extend(entry.models.drain(..));
-            entry.models = merged;
-            entry.ok = true;
+        } else {
+            Vec::new()
+        };
+
+        if merge_provider_model_entries(&mut cat, name, &def.provider, daemon_entries, |k| {
+            nemesis8::provider_def::host_credentialed_env_lookup(&def.provider, k, workspace_env)
+        }) {
             has_any = true;
         }
     }
 
     if has_any { Some(cat) } else { None }
 }
-
 /// Fetch just the server model catalog. Resolution order:
 /// fresh disk cache (within the endpoint's ttl_seconds) → network (5s
 /// timeout, result written to the cache) → stale disk cache → None.
@@ -5809,5 +5931,154 @@ mod lume_gitignore_prompt_tests {
             let dir = tempfile::tempdir().unwrap();
             assert_eq!(prompt_gitignore_consent(dir.path()), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod ergo_host_catalog_tests {
+    use super::*;
+    use nemesis8::controlroom::{ModelCatalog, ModelEntry, ProviderModels};
+    use nemesis8::provider_def::ProviderDef;
+
+    fn lookup_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    #[test]
+    fn credentialed_models_surface_without_ollama_or_remote_and_dedup_against_remote() {
+        let def: ProviderDef = toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+
+        // 1. Both Ollama and remote catalog down -> hosted Ergo entries still surface.
+        let mut offline = ModelCatalog::default();
+        assert!(merge_provider_model_entries(
+            &mut offline,
+            "opencode2",
+            &def.provider,
+            Vec::new(),
+            lookup_from(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", "tok"),
+                ("BOUNDLESS_API_KEY", "bdl"),
+            ]),
+        ));
+        let p = &offline.providers["opencode2"];
+        assert!(p.ok);
+        let ids: Vec<&str> = p.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "bedrock-runtime/global.amazon.ergo-1.0",
+                "bedrock-runtime/us.amazon.ergo-1.0",
+                "boundless/amazon/ergo",
+            ]
+        );
+        assert!(p.models.iter().all(|m| m.local_only));
+
+        // 2. When remote catalog already advertises `bedrock-runtime/global.amazon.ergo-1.0`,
+        // it is deduplicated by ID and NOT marked local_only, while local-only IDs stay local_only.
+        let mut with_remote = ModelCatalog::default();
+        with_remote.providers.insert(
+            "opencode2".into(),
+            ProviderModels {
+                ok: true,
+                default: None,
+                models: vec![
+                    ModelEntry {
+                        id: "bedrock-runtime/global.amazon.ergo-1.0".into(),
+                        label: "Remote Ergo".into(),
+                        local_only: false,
+                    },
+                    ModelEntry {
+                        id: "anthropic/claude-sonnet-4".into(),
+                        label: "Claude Sonnet 4".into(),
+                        local_only: false,
+                    },
+                ],
+            },
+        );
+        assert!(merge_provider_model_entries(
+            &mut with_remote,
+            "opencode2",
+            &def.provider,
+            vec![ModelEntry {
+                id: "ollama/glm-5:cloud".into(),
+                label: "ollama/glm-5:cloud (cloud)".into(),
+                local_only: false,
+            }],
+            lookup_from(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", "tok"),
+                ("BOUNDLESS_API_KEY", "bdl"),
+            ]),
+        ));
+        let merged = &with_remote.providers["opencode2"].models;
+        let global_matches: Vec<_> = merged
+            .iter()
+            .filter(|m| m.id == "bedrock-runtime/global.amazon.ergo-1.0")
+            .collect();
+        assert_eq!(global_matches.len(), 1);
+        assert!(!global_matches[0].local_only);
+        assert!(
+            merged
+                .iter()
+                .find(|m| m.id == "boundless/amazon/ergo")
+                .unwrap()
+                .local_only
+        );
+        assert!(merged.iter().any(|m| m.id == "anthropic/claude-sonnet-4"));
+    }
+
+    #[test]
+    fn host_launch_validation_fails_fast_on_missing_cred_or_wrong_region() {
+        let providers_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("providers");
+        let prev_prov = std::env::var_os("NEMESIS8_PROVIDERS_DIR");
+        let prev_tok = std::env::var_os("AWS_BEARER_TOKEN_BEDROCK");
+        let prev_reg = std::env::var_os("AWS_REGION");
+        let prev_br_reg = std::env::var_os("AWS_BEDROCK_REGION");
+        unsafe {
+            std::env::set_var("NEMESIS8_PROVIDERS_DIR", &providers_dir);
+            std::env::remove_var("AWS_BEARER_TOKEN_BEDROCK");
+            std::env::remove_var("AWS_BEDROCK_REGION");
+            std::env::remove_var("AWS_REGION");
+        }
+
+        let mut cfg = Config::default();
+        cfg.provider = nemesis8::config::Provider("opencode2".into());
+
+        // Missing cred -> explicit pick errors immediately.
+        let err = validate_host_launch_model(&cfg, Some("bedrock-runtime/global.amazon.ergo-1.0"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("AWS_BEARER_TOKEN_BEDROCK"));
+
+        // Workspace [env] cred + EU region + US pick -> errors with region hint.
+        cfg.env
+            .vars
+            .insert("AWS_BEARER_TOKEN_BEDROCK".into(), "tok".into());
+        cfg.env.vars.insert("AWS_REGION".into(), "eu-west-1".into());
+        let err_us = validate_host_launch_model(&cfg, Some("bedrock-runtime/us.amazon.ergo-1.0"))
+            .unwrap_err()
+            .to_string();
+        assert!(err_us.contains("global.amazon.ergo-1.0"));
+
+        // Switching to global succeeds.
+        assert!(
+            validate_host_launch_model(&cfg, Some("bedrock-runtime/global.amazon.ergo-1.0"))
+                .is_ok()
+        );
+
+        let restore = |k: &str, v: Option<std::ffi::OsString>| unsafe {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        };
+        restore("NEMESIS8_PROVIDERS_DIR", prev_prov);
+        restore("AWS_BEARER_TOKEN_BEDROCK", prev_tok);
+        restore("AWS_REGION", prev_reg);
+        restore("AWS_BEDROCK_REGION", prev_br_reg);
     }
 }

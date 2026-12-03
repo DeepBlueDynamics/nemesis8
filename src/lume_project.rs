@@ -896,6 +896,7 @@ mod tests {
 
         // Index alpha FIRST, then sailfish SECOND — proving sailfish never clobbers alpha!
         assert!(run_locked_lume_index(lume_bin, &alpha_paths, Stdio::null()).unwrap().success());
+        let init_index_sec = current_unix_secs();
         assert!(run_locked_lume_index(lume_bin, &sailfish_paths, Stdio::null()).unwrap().success());
 
         // Pick an ephemeral free localhost port and launch real `lume serve` in alpha/.nemesis8.
@@ -977,6 +978,11 @@ mod tests {
         assert!(miss_sf_sess.contains("No hits found"), "sailfish session leaked into alpha: {miss_sf_sess}");
 
         // 3. Live append + re-index hot-reloads immediately without restarting `lume serve`.
+        // Lume 0.15.3 compares file mtimes at 1-second (`unix_secs`) granularity, so step
+        // into a strictly newer second before writing the appended turn.
+        while current_unix_secs() <= init_index_sec {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         {
             let mut f = OpenOptions::new().append(true).open(&codex_jsonl).unwrap();
             writeln!(

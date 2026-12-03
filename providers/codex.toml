@@ -62,3 +62,8 @@ session_dirs = [".codex/sessions"]
 command = """set -euo pipefail; if [ -x /usr/local/bin/codex_login.sh ]; then /usr/local/bin/codex_login.sh; else socat TCP-LISTEN:1455,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:1455 & bridge_pid=$!; trap 'kill "$bridge_pid" 2>/dev/null || true' EXIT INT TERM; codex login; fi"""
 ports = ["1455:1455"]
 callback_ports = [1455]
+
+[provider.config_defaults]
+# Request published reasoning summaries for Codex/OpenAI models (raw CoT stays off).
+# Verified live on Codex 0.172.0 --strict-config.
+model_reasoning_summary = "auto"

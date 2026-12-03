@@ -78,6 +78,10 @@ pub struct ProviderSpec {
     /// have no backend server. See ServeSpec.
     #[serde(default)]
     pub serve: Option<ServeSpec>,
+    /// Credential-gated hosted model backends surfaced independently of local
+    /// daemons and emitted via `{env:KEY}` references (never raw secrets).
+    #[serde(default)]
+    pub credentialed_models: Vec<CredentialedModelProviderSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -198,6 +202,11 @@ pub struct ConfigDirSpec {
     /// (default) = servers go in the settings file under `mcp_key` (normal case).
     #[serde(default)]
     pub mcp_project_file: String,
+    /// Optional env var holding an in-memory JSON overlay applied by the CLI
+    /// after reading its config file (e.g. `OPENCODE_CONFIG_CONTENT`). Keeps
+    /// per-session credentialed providers and model picks isolated off shared volumes.
+    #[serde(default)]
+    pub overlay_env: Option<String>,
 }
 
 fn default_mcp_allowlist_pointer() -> String {
@@ -1190,6 +1199,486 @@ pub fn resolve_host_cloud_models_for_launch(
 pub fn ollama_cloud_disabled() -> bool {
     std::env::var("NEMESIS8_OLLAMA_CLOUD").is_ok_and(|v| v.trim() == "0")
 }
+
+fn default_openai_compat_npm() -> String {
+    "@ai-sdk/openai-compatible".to_string()
+}
+
+/// One credential-gated hosted backend (e.g. Bedrock OpenAI endpoint or Boundless)
+/// declared under `[[provider.credentialed_models]]`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct CredentialedModelProviderSpec {
+    pub provider_id: String,
+    pub name: String,
+    #[serde(default = "default_openai_compat_npm")]
+    pub npm: String,
+    pub credential_env: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub base_url_template: Option<String>,
+    #[serde(default)]
+    pub region_env_chain: Vec<String>,
+    #[serde(default)]
+    pub default_region: Option<String>,
+    #[serde(default)]
+    pub allowed_regions: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<CredentialedModelSpec>,
+}
+
+/// One model inside a [`CredentialedModelProviderSpec`].
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct CredentialedModelSpec {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub picker_label: Option<String>,
+    #[serde(default)]
+    pub allowed_regions: Vec<String>,
+    pub context_limit: u64,
+    pub output_limit: u64,
+    #[serde(default)]
+    pub output_limit_env: Option<String>,
+    #[serde(default)]
+    pub output_limit_min: Option<u64>,
+    #[serde(default)]
+    pub output_limit_max: Option<u64>,
+    #[serde(default = "default_true")]
+    pub tool_call: bool,
+    #[serde(default)]
+    pub reasoning: Option<bool>,
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    #[serde(default)]
+    pub output_modalities: Vec<String>,
+    #[serde(default)]
+    pub options: Option<serde_json::Value>,
+}
+
+/// Eligible hosted picker option produced by [`resolve_credentialed_models`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCredentialedModelEntry {
+    pub id: String,
+    pub label: String,
+}
+
+/// Resolved credential-gated hosted models + OpenCode v1 provider config blocks.
+/// Contains only `{env:KEY}` references in `options.apiKey` — never raw secrets.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ResolvedCredentialedModels {
+    pub picker_entries: Vec<ResolvedCredentialedModelEntry>,
+    pub provider_blocks: serde_json::Map<String, serde_json::Value>,
+    pub warnings: Vec<String>,
+}
+
+fn non_empty_lookup<F>(lookup: &F, key: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let k = key.trim();
+    if k.is_empty() {
+        return None;
+    }
+    lookup(k).and_then(|v| {
+        let t = v.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    })
+}
+
+fn is_valid_region_syntax(region: &str) -> bool {
+    !region.is_empty()
+        && !region.starts_with('-')
+        && !region.ends_with('-')
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn resolve_backend_endpoint<F>(
+    backend: &CredentialedModelProviderSpec,
+    lookup: &F,
+) -> Result<(Option<String>, String), String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let needs_region = backend
+        .base_url_template
+        .as_deref()
+        .is_some_and(|t| t.contains("{region}"))
+        || !backend.region_env_chain.is_empty()
+        || backend.default_region.is_some();
+
+    if !needs_region {
+        let url = backend
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "credentialed backend '{}' is missing base_url / base_url_template",
+                    backend.provider_id
+                )
+            })?;
+        return Ok((None, url.to_string()));
+    }
+
+    let mut chosen: Option<(String, String)> = None;
+    for env_key in &backend.region_env_chain {
+        if let Some(val) = non_empty_lookup(lookup, env_key) {
+            chosen = Some((val, env_key.clone()));
+            break;
+        }
+    }
+    if chosen.is_none() {
+        if let Some(def_r) = backend
+            .default_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            chosen = Some((def_r.to_string(), "default_region".to_string()));
+        }
+    }
+
+    let (region, source) = chosen.ok_or_else(|| {
+        format!(
+            "no region configured for credentialed backend '{}' (checked: {})",
+            backend.provider_id,
+            backend.region_env_chain.join(", ")
+        )
+    })?;
+
+    if !is_valid_region_syntax(&region) {
+        return Err(format!(
+            "invalid region '{region}' (from {source}) for '{}'; expected lowercase ASCII letters, digits, and hyphens only",
+            backend.provider_id
+        ));
+    }
+
+    if !backend.allowed_regions.is_empty()
+        && !backend.allowed_regions.iter().any(|allowed| allowed == &region)
+    {
+        return Err(format!(
+            "region '{region}' (from {source}) is not supported for '{}'; allowed regions: {}",
+            backend.provider_id,
+            backend.allowed_regions.join(", ")
+        ));
+    }
+
+    let base_url = match backend
+        .base_url_template
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(tmpl) => tmpl.replace("{region}", &region),
+        None => backend
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "credentialed backend '{}' is missing base_url / base_url_template",
+                    backend.provider_id
+                )
+            })?
+            .to_string(),
+    };
+
+    Ok((Some(region), base_url))
+}
+
+fn model_allowed_in_region(model: &CredentialedModelSpec, region: Option<&str>) -> bool {
+    if model.allowed_regions.is_empty() {
+        return true;
+    }
+    region.is_some_and(|r| model.allowed_regions.iter().any(|allowed| allowed == r))
+}
+
+fn format_bounds(min: Option<u64>, max: Option<u64>) -> String {
+    match (min, max) {
+        (Some(lo), Some(hi)) => format!("{lo}..={hi}"),
+        (Some(lo), None) => format!(">= {lo}"),
+        (None, Some(hi)) => format!("<= {hi}"),
+        (None, None) => "any positive integer".to_string(),
+    }
+}
+
+fn resolve_model_output_limit<F>(model: &CredentialedModelSpec, lookup: &F) -> Result<u64, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(env_name) = model
+        .output_limit_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(model.output_limit);
+    };
+
+    let Some(raw) = non_empty_lookup(lookup, env_name) else {
+        return Ok(model.output_limit);
+    };
+
+    let parsed = raw.parse::<u64>().map_err(|_| {
+        format!(
+            "invalid {env_name}='{raw}'; expected an integer in {}",
+            format_bounds(model.output_limit_min, model.output_limit_max)
+        )
+    })?;
+
+    if model.output_limit_min.is_some_and(|lo| parsed < lo)
+        || model.output_limit_max.is_some_and(|hi| parsed > hi)
+    {
+        return Err(format!(
+            "{env_name}={parsed} is out of bounds; expected {}",
+            format_bounds(model.output_limit_min, model.output_limit_max)
+        ));
+    }
+
+    Ok(parsed)
+}
+
+fn build_credentialed_model_json(model: &CredentialedModelSpec, output_limit: u64) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".to_string(), serde_json::Value::String(model.name.clone()));
+    obj.insert("tool_call".to_string(), serde_json::Value::Bool(model.tool_call));
+    if let Some(reasoning) = model.reasoning {
+        obj.insert("reasoning".to_string(), serde_json::Value::Bool(reasoning));
+    }
+    if !model.input_modalities.is_empty() || !model.output_modalities.is_empty() {
+        let mut mods = serde_json::Map::new();
+        if !model.input_modalities.is_empty() {
+            mods.insert(
+                "input".to_string(),
+                serde_json::Value::Array(
+                    model
+                        .input_modalities
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        if !model.output_modalities.is_empty() {
+            mods.insert(
+                "output".to_string(),
+                serde_json::Value::Array(
+                    model
+                        .output_modalities
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        obj.insert("modalities".to_string(), serde_json::Value::Object(mods));
+    }
+    obj.insert(
+        "limit".to_string(),
+        serde_json::json!({
+            "context": model.context_limit,
+            "output": output_limit,
+        }),
+    );
+    if let Some(options) = &model.options {
+        obj.insert("options".to_string(), options.clone());
+    }
+    serde_json::Value::Object(obj)
+}
+
+/// Resolve credential-gated hosted models for both host pickers and container
+/// overlays. Uses `lookup` to check credential presence and non-secret backend
+/// settings, emits `{env:KEY}` references (never raw credential values), and
+/// enforces region & output-limit validation.
+pub fn resolve_credentialed_models<F>(
+    spec: &ProviderSpec,
+    lookup: F,
+) -> ResolvedCredentialedModels
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut out = ResolvedCredentialedModels::default();
+
+    for backend in &spec.credentialed_models {
+        if non_empty_lookup(&lookup, &backend.credential_env).is_none() {
+            continue;
+        }
+
+        let (region, base_url) = match resolve_backend_endpoint(backend, &lookup) {
+            Ok(v) => v,
+            Err(msg) => {
+                out.warnings.push(msg);
+                continue;
+            }
+        };
+
+        let mut models_map = serde_json::Map::new();
+        for model in &backend.models {
+            if !model_allowed_in_region(model, region.as_deref()) {
+                continue;
+            }
+            let output_limit = match resolve_model_output_limit(model, &lookup) {
+                Ok(n) => n,
+                Err(msg) => {
+                    out.warnings.push(msg);
+                    continue;
+                }
+            };
+
+            let full_id = format!("{}/{}", backend.provider_id, model.id);
+            let label = model
+                .picker_label
+                .clone()
+                .filter(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| full_id.clone());
+            out.picker_entries
+                .push(ResolvedCredentialedModelEntry { id: full_id, label });
+            models_map.insert(
+                model.id.clone(),
+                build_credentialed_model_json(model, output_limit),
+            );
+        }
+
+        if models_map.is_empty() {
+            continue;
+        }
+
+        let api_key_ref = format!("{{env:{}}}", backend.credential_env.trim());
+        out.provider_blocks.insert(
+            backend.provider_id.clone(),
+            serde_json::json!({
+                "npm": backend.npm,
+                "name": backend.name,
+                "options": {
+                    "baseURL": base_url,
+                    "apiKey": api_key_ref,
+                },
+                "models": serde_json::Value::Object(models_map),
+            }),
+        );
+    }
+
+    out
+}
+
+/// Validate an explicitly chosen launch model against `spec.credentialed_models`.
+/// Models not belonging to `spec.credentialed_models` pass unchanged (`Ok(())`).
+pub fn validate_explicit_credentialed_model_pick<F>(
+    spec: &ProviderSpec,
+    model_id: &str,
+    lookup: F,
+) -> Result<(), String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let chosen = model_id.trim();
+    if chosen.is_empty() {
+        return Ok(());
+    }
+
+    let matched = spec.credentialed_models.iter().find_map(|backend| {
+        backend.models.iter().find_map(|model| {
+            let full = format!("{}/{}", backend.provider_id, model.id);
+            (chosen == full).then_some((backend, model))
+        })
+    });
+
+    let Some((backend, model)) = matched else {
+        return Ok(());
+    };
+
+    if non_empty_lookup(&lookup, &backend.credential_env).is_none() {
+        let env_name = backend.credential_env.trim();
+        return Err(format!(
+            "model '{chosen}' requires `{env_name}`, which is not set. Store it with \
+             `n8 secrets set {env_name}` or set `{env_name}` in your environment / `.nemesis8.toml` `[env]`."
+        ));
+    }
+
+    let (region, _) =
+        resolve_backend_endpoint(backend, &lookup).map_err(|e| format!("model '{chosen}': {e}"))?;
+
+    if !model_allowed_in_region(model, region.as_deref()) {
+        let r = region.as_deref().unwrap_or("<none>");
+        let alt = backend
+            .models
+            .iter()
+            .find(|other| other.id != model.id && model_allowed_in_region(other, region.as_deref()))
+            .map(|other| format!(" Or switch to `{}/{}`.", backend.provider_id, other.id))
+            .unwrap_or_default();
+        let region_envs = if backend.region_env_chain.is_empty() {
+            "the region".to_string()
+        } else {
+            backend.region_env_chain.join(" or ")
+        };
+        return Err(format!(
+            "model '{chosen}' is only allowed in region(s) [{}], but resolved region is '{r}'. \
+             Set {region_envs} to an allowed region.{alt}",
+            model.allowed_regions.join(", ")
+        ));
+    }
+
+    resolve_model_output_limit(model, &lookup).map_err(|e| format!("model '{chosen}': {e}"))?;
+
+    Ok(())
+}
+
+impl ProviderSpec {
+    /// Collect deduplicated `(credential_envs, setting_envs)` declared by
+    /// `credentialed_models` so `build_env` forwards secrets and non-secret
+    /// region/limit settings only for the active provider.
+    pub fn credentialed_env_keys(&self) -> (Vec<String>, Vec<String>) {
+        let mut creds = Vec::new();
+        let mut settings = Vec::new();
+        for backend in &self.credentialed_models {
+            push_unique_str(&mut creds, backend.credential_env.trim().to_string());
+            for rk in &backend.region_env_chain {
+                push_unique_str(&mut settings, rk.trim().to_string());
+            }
+            for m in &backend.models {
+                if let Some(ok) = &m.output_limit_env {
+                    push_unique_str(&mut settings, ok.trim().to_string());
+                }
+            }
+        }
+        (creds, settings)
+    }
+}
+
+/// Host-side lookup matching `DockerOps::build_env` precedence:
+/// - Credentials (`credential_env`): non-empty keychain > host env > `[env]` vars.
+/// - Non-secret settings (`region_env_chain`, `output_limit_env`): host env > `[env]` vars.
+pub fn host_credentialed_env_lookup(
+    spec: &ProviderSpec,
+    key: &str,
+    workspace_env: &HashMap<String, String>,
+) -> Option<String> {
+    let non_empty = |s: String| (!s.trim().is_empty()).then_some(s);
+    let is_cred = spec
+        .credentialed_models
+        .iter()
+        .any(|cm| cm.credential_env.trim() == key.trim());
+    if is_cred {
+        crate::secrets::get(key)
+            .ok()
+            .flatten()
+            .and_then(non_empty)
+            .or_else(|| std::env::var(key).ok().and_then(non_empty))
+            .or_else(|| workspace_env.get(key).cloned().and_then(non_empty))
+    } else {
+        std::env::var(key)
+            .ok()
+            .and_then(non_empty)
+            .or_else(|| workspace_env.get(key).cloned().and_then(non_empty))
+    }
+}
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ApiKeySpec {
     #[serde(default)]
@@ -1846,5 +2335,260 @@ mod cloud_discovery_tests {
         let container_got =
             discover_cloud_models_blocking(&container_spec, Some(&srv.base_url), false).unwrap();
         assert_eq!(container_got, vec!["qwen3-coder:480b-cloud"]);
+    }
+}
+
+#[cfg(test)]
+mod credentialed_models_tests {
+    use super::*;
+
+    fn opencode_specs() -> (ProviderSpec, ProviderSpec) {
+        let oc1: ProviderDef = toml::from_str(include_str!("../providers/opencode.toml")).unwrap();
+        let oc2: ProviderDef = toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+        (oc1.provider, oc2.provider)
+    }
+
+    fn lookup_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string())
+        }
+    }
+
+    #[test]
+    fn opencode_and_opencode2_credentialed_models_and_overlay_env_match() {
+        let (oc1, oc2) = opencode_specs();
+        assert_eq!(
+            oc1.config_dir.overlay_env.as_deref(),
+            Some("OPENCODE_CONFIG_CONTENT")
+        );
+        assert_eq!(oc1.config_dir.overlay_env, oc2.config_dir.overlay_env);
+        assert_eq!(oc1.credentialed_models.len(), 2);
+        assert_eq!(oc1.credentialed_models, oc2.credentialed_models);
+
+        let hint1 = oc1.picker_hint.as_deref().unwrap();
+        let hint2 = oc2.picker_hint.as_deref().unwrap();
+        assert!(hint1.contains("Ollama and configured hosted models"));
+        assert!(hint2.contains("Ollama and configured hosted models"));
+    }
+
+    #[test]
+    fn missing_or_whitespace_credentials_emit_nothing() {
+        let (oc1, _) = opencode_specs();
+        let empty = resolve_credentialed_models(&oc1, |_| None);
+        assert!(empty.picker_entries.is_empty());
+        assert!(empty.provider_blocks.is_empty());
+        assert!(empty.warnings.is_empty());
+
+        let ws = resolve_credentialed_models(
+            &oc1,
+            lookup_from(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", "   \t "),
+                ("BOUNDLESS_API_KEY", ""),
+            ]),
+        );
+        assert!(ws.picker_entries.is_empty());
+        assert!(ws.provider_blocks.is_empty());
+        assert!(ws.warnings.is_empty());
+    }
+
+    #[test]
+    fn bedrock_and_boundless_emit_independent_env_refs_without_leaking_secrets() {
+        let (oc2, _) = opencode_specs();
+        let bedrock_secret = "bedrock-super-secret-xyz";
+        let boundless_secret = "boundless-super-secret-abc";
+
+        let res = resolve_credentialed_models(
+            &oc2,
+            lookup_from(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", bedrock_secret),
+                ("BOUNDLESS_API_KEY", boundless_secret),
+            ]),
+        );
+        assert!(res.warnings.is_empty());
+        let ids: Vec<&str> = res.picker_entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "bedrock-runtime/global.amazon.ergo-1.0",
+                "bedrock-runtime/us.amazon.ergo-1.0",
+                "boundless/amazon/ergo",
+            ]
+        );
+
+        let serialized = serde_json::to_string(&res.provider_blocks).unwrap();
+        assert!(!serialized.contains(bedrock_secret));
+        assert!(!serialized.contains(boundless_secret));
+
+        let br = &res.provider_blocks["bedrock-runtime"];
+        assert_eq!(
+            br["options"]["baseURL"],
+            "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1"
+        );
+        assert_eq!(br["options"]["apiKey"], "{env:AWS_BEARER_TOKEN_BEDROCK}");
+        let global = &br["models"]["global.amazon.ergo-1.0"];
+        assert_eq!(global["tool_call"], true);
+        assert_eq!(global["modalities"]["input"], serde_json::json!(["text"]));
+        assert_eq!(global["modalities"]["output"], serde_json::json!(["text"]));
+        assert_eq!(global["limit"]["context"], 1048568);
+        assert_eq!(global["limit"]["output"], 32768);
+        assert_eq!(global["options"]["reasoningEffort"], "medium");
+
+        let bdl = &res.provider_blocks["boundless"];
+        assert_eq!(
+            bdl["options"]["baseURL"],
+            "https://api.inference.boundless.network/v1"
+        );
+        assert_eq!(bdl["options"]["apiKey"], "{env:BOUNDLESS_API_KEY}");
+        let ergo = &bdl["models"]["amazon/ergo"];
+        assert_eq!(ergo["tool_call"], true);
+        assert_eq!(ergo["reasoning"], true);
+        assert_eq!(ergo["limit"]["context"], 1048576);
+        assert_eq!(ergo["limit"]["output"], 131072);
+    }
+
+    #[test]
+    fn bedrock_region_precedence_filtering_and_injection_guards() {
+        let (oc1, _) = opencode_specs();
+
+        // AWS_BEDROCK_REGION overrides AWS_REGION; eu-west-1 drops US-only profile.
+        let eu = resolve_credentialed_models(
+            &oc1,
+            lookup_from(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", "tok"),
+                ("AWS_BEDROCK_REGION", "eu-west-1"),
+                ("AWS_REGION", "us-east-1"),
+            ]),
+        );
+        assert!(eu.warnings.is_empty());
+        assert_eq!(
+            eu.picker_entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bedrock-runtime/global.amazon.ergo-1.0"]
+        );
+        assert_eq!(
+            eu.provider_blocks["bedrock-runtime"]["options"]["baseURL"],
+            "https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1"
+        );
+        assert!(eu.provider_blocks["bedrock-runtime"]["models"]
+            .get("us.amazon.ergo-1.0")
+            .is_none());
+
+        // Whitespace AWS_BEDROCK_REGION falls through to AWS_REGION.
+        let fallback = resolve_credentialed_models(
+            &oc1,
+            lookup_from(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", "tok"),
+                ("AWS_BEDROCK_REGION", "  "),
+                ("AWS_REGION", "us-east-2"),
+            ]),
+        );
+        assert_eq!(
+            fallback.provider_blocks["bedrock-runtime"]["options"]["baseURL"],
+            "https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1"
+        );
+        assert_eq!(fallback.picker_entries.len(), 2);
+
+        // Unsupported model-card regions and URL injection payloads are rejected.
+        for bad in [
+            "ap-east-1",
+            "me-central-1",
+            "me-south-1",
+            "cn-north-1",
+            "us-west-2.attacker.example",
+            "us-west-2/foo",
+            "US-WEST-2",
+        ] {
+            let res = resolve_credentialed_models(
+                &oc1,
+                lookup_from(&[
+                    ("AWS_BEARER_TOKEN_BEDROCK", "tok"),
+                    ("AWS_REGION", bad),
+                ]),
+            );
+            assert!(
+                res.provider_blocks.is_empty(),
+                "bad region `{bad}` must not resolve"
+            );
+            assert!(!res.warnings.is_empty(), "bad region `{bad}` should warn");
+        }
+    }
+
+    #[test]
+    fn bedrock_output_limit_override_and_explicit_pick_validation() {
+        let (oc2, _) = opencode_specs();
+
+        // Valid override within 8192..=131072 applies only to Bedrock (Boundless stays 131072).
+        let ok = resolve_credentialed_models(
+            &oc2,
+            lookup_from(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", "tok"),
+                ("BOUNDLESS_API_KEY", "bdl"),
+                ("NEMESIS8_BEDROCK_ERGO_MAX_OUTPUT_TOKENS", "65536"),
+            ]),
+        );
+        assert!(ok.warnings.is_empty());
+        assert_eq!(
+            ok.provider_blocks["bedrock-runtime"]["models"]["global.amazon.ergo-1.0"]["limit"]["output"],
+            65536
+        );
+
+        // Out-of-bounds or non-numeric overrides warn + skip Bedrock models.
+        for bad_max in ["4096", "131073", "abc"] {
+            let bad = resolve_credentialed_models(
+                &oc2,
+                lookup_from(&[
+                    ("AWS_BEARER_TOKEN_BEDROCK", "tok"),
+                    ("NEMESIS8_BEDROCK_ERGO_MAX_OUTPUT_TOKENS", bad_max),
+                ]),
+            );
+            assert!(bad.provider_blocks.is_empty(), "bad max {bad_max}");
+            assert!(!bad.warnings.is_empty(), "bad max {bad_max} warns");
+        }
+
+        // Unrelated models bypass credentialed validation.
+        assert!(validate_explicit_credentialed_model_pick(
+            &oc2,
+            "ollama/glm-5.3:cloud",
+            |_| None
+        )
+        .is_ok());
+
+        // Missing cred gives actionable error.
+        let err_missing = validate_explicit_credentialed_model_pick(
+            &oc2,
+            "bedrock-runtime/global.amazon.ergo-1.0",
+            |_| None,
+        )
+        .unwrap_err();
+        assert!(err_missing.contains("AWS_BEARER_TOKEN_BEDROCK"));
+
+        // US model in EU region fails with guidance to global profile.
+        let err_region = validate_explicit_credentialed_model_pick(
+            &oc2,
+            "bedrock-runtime/us.amazon.ergo-1.0",
+            lookup_from(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", "tok"),
+                ("AWS_REGION", "eu-west-1"),
+            ]),
+        )
+        .unwrap_err();
+        assert!(err_region.contains("global.amazon.ergo-1.0"));
+
+        // Out-of-bounds max tokens fails explicitly.
+        let err_max = validate_explicit_credentialed_model_pick(
+            &oc2,
+            "bedrock-runtime/global.amazon.ergo-1.0",
+            lookup_from(&[
+                ("AWS_BEARER_TOKEN_BEDROCK", "tok"),
+                ("NEMESIS8_BEDROCK_ERGO_MAX_OUTPUT_TOKENS", "4096"),
+            ]),
+        )
+        .unwrap_err();
+        assert!(err_max.contains("8192..=131072"));
     }
 }

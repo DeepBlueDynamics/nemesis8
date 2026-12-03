@@ -185,6 +185,11 @@ pub struct Config {
     #[serde(default)]
     pub gateway_auto_start: Option<bool>,
 
+    /// Export published model reasoning summaries into project-local transcripts
+    /// (`.nemesis8/sessions/**`). `None` (default) treats summaries as enabled (`true`).
+    #[serde(default)]
+    pub export_reasoning_summaries: Option<bool>,
+
     /// Integrations — auto-connect to running services
     #[serde(default)]
     pub integrations: Integrations,
@@ -515,6 +520,7 @@ impl Default for Config {
             remote_token: None,
             remotes: Vec::new(),
             gateway_auto_start: None,
+            export_reasoning_summaries: None,
             integrations: Integrations::default(),
             control_plane: None,
             charon: None,
@@ -3401,5 +3407,32 @@ url = "http://lab.local:9801"
         let (reloaded, info) = Config::load_build_prefs_from(&global, None);
         assert!(info.from_global);
         assert_eq!(reloaded, prefs);
+    }
+
+    #[test]
+    fn export_reasoning_summaries_defaults_none_and_merges_workspace_over_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home_cfg = dir.path().join("home.toml");
+        let local_cfg = dir.path().join("local.toml");
+
+        let bare: Config = toml::from_str("").unwrap();
+        assert_eq!(bare.export_reasoning_summaries, None);
+
+        let home_false: Config = toml::from_str("export_reasoning_summaries = false\n").unwrap();
+        assert_eq!(home_false.export_reasoning_summaries, Some(false));
+
+        std::fs::write(&home_cfg, "export_reasoning_summaries = false\n").unwrap();
+        std::fs::write(&local_cfg, "export_reasoning_summaries = true\n").unwrap();
+
+        let home_val: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&home_cfg).unwrap()).unwrap();
+        let local_val: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&local_cfg).unwrap()).unwrap();
+        let mut merged = home_val.as_table().unwrap().clone();
+        for (k, v) in local_val.as_table().unwrap() {
+            merged.insert(k.clone(), v.clone());
+        }
+        let cfg: Config = toml::Value::Table(merged).try_into().unwrap();
+        assert_eq!(cfg.export_reasoning_summaries, Some(true));
     }
 }

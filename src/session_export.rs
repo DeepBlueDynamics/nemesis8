@@ -15,7 +15,17 @@ const PART_BYTES: usize = 64 * 1024;
 const TURN_BYTES: usize = 12 * 1024;
 const PREVIEW_BYTES: usize = 512;
 const ANCHOR_BYTES: usize = 256;
+const REASONING_BYTES: usize = 4 * 1024;
 
+fn reasoning_summaries_enabled() -> bool {
+    !matches!(
+        std::env::var("NEMESIS8_SESSION_REASONING_SUMMARIES")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "false")
+    )
+}
 pub fn project_local_dir(workspace: &Path) -> PathBuf {
     workspace.join(PROJECT_LOCAL_DIR)
 }
@@ -354,9 +364,8 @@ fn file_turns(path: &Path, provider: &str, cursor: &mut Cursor) -> Result<Vec<Tu
         let value: Value = serde_json::from_reader(file)?;
         cursor.source = None;
         return Ok(value.get("messages").and_then(Value::as_array).into_iter().flatten()
-            .filter_map(|record| parse_record(record, provider)).collect());
+            .flat_map(|record| parse_record(record, provider)).collect());
     }
-
     let previous = cursor.offset;
     if cursor.source.as_deref() != Some(path) || size < previous
         || (size == previous && cursor.modified_ns != modified_ns)
@@ -385,9 +394,16 @@ fn file_turns(path: &Path, provider: &str, cursor: &mut Cursor) -> Result<Vec<Tu
             let kind = value_text(&record, "type");
             let codex = matches!(provider, "codex" | "sakana");
             let fallback = codex && kind == Some("event_msg");
-            let turn = if fallback { codex_event(&record) } else { parse_record(&record, provider) };
-            if let Some(mut turn) = turn {
-                if codex && turn.role != "Tool call" && matches!(kind, Some("event_msg" | "response_item")) {
+            let extracted = if fallback {
+                codex_event(&record).into_iter().collect()
+            } else {
+                parse_record(&record, provider)
+            };
+            for mut turn in extracted {
+                if codex
+                    && !matches!(turn.role, "Tool call" | "Reasoning summary")
+                    && matches!(kind, Some("event_msg" | "response_item"))
+                {
                     // The same message can appear on both channels, sometimes in
                     // separate polls. Pair occurrences without dropping repeated turns.
                     let fingerprint = digest(format!("{}:{}", turn.role, turn.text));
@@ -497,46 +513,98 @@ fn codex_event(record: &Value) -> Option<Turn> {
     turn(None, role, value_text(payload, "message")?.to_owned())
 }
 
-fn parse_record(record: &Value, provider: &str) -> Option<Turn> {
-    if record.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+fn summary_text_from_array(summary: Option<&Value>) -> String {
+    summary
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| value_text(item, "type") == Some("summary_text"))
+        .filter_map(|item| value_text(item, "text").map(str::trim))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn reasoning_summary_turn(id: Option<String>, text: &str) -> Option<Turn> {
+    if !reasoning_summaries_enabled() {
         return None;
+    }
+    let bounded_text = bounded(text.trim(), REASONING_BYTES);
+    (!bounded_text.is_empty()).then_some(Turn {
+        id,
+        role: "Reasoning summary",
+        text: bounded_text,
+    })
+}
+
+fn parse_record(record: &Value, provider: &str) -> Vec<Turn> {
+    if record.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        return Vec::new();
     }
     let kind = value_text(record, "type").unwrap_or_default();
     if provider == "antigravity" {
-        let id = record.get("step_index").and_then(Value::as_u64).map(|step| format!("step:{step}"));
+        let step_num = record.get("step_index").and_then(Value::as_u64);
+        let id = step_num.map(|step| format!("step:{step}"));
         return match kind {
             "USER_INPUT" => {
-                let text = value_text(record, "content")?;
+                let Some(text) = value_text(record, "content") else {
+                    return Vec::new();
+                };
                 let request = text.split_once("<USER_REQUEST>")
                     .and_then(|(_, text)| text.split_once("</USER_REQUEST>")).map(|(text, _)| text);
                 if request.is_none() && text.contains("<SYSTEM_MESSAGE>") {
-                    return None;
+                    return Vec::new();
                 }
-                turn(id, "User", request.unwrap_or(text).to_owned())
+                turn(id, "User", request.unwrap_or(text).to_owned()).into_iter().collect()
             }
             "PLANNER_RESPONSE" => {
+                let mut out = Vec::new();
+                if let Some(thinking) = value_text(record, "thinking") {
+                    let r_id = step_num.map(|step| format!("reasoning:step:{step}"));
+                    out.extend(reasoning_summary_turn(r_id, thinking));
+                }
                 let mut text = content(&record["content"], false);
                 append_tools(&mut text, &record["tool_calls"]);
-                turn(id, "Assistant", text)
+                out.extend(turn(id, "Assistant", text));
+                out
             }
-            _ => None,
+            _ => Vec::new(),
         };
     }
 
+    if provider == "grok" && kind == "reasoning" {
+        let raw_id = value_text(record, "id");
+        if raw_id.is_some_and(|id| id.starts_with("tco_")) {
+            return Vec::new();
+        }
+        let summary = summary_text_from_array(record.get("summary"));
+        let id = raw_id.map(|id| format!("reasoning:{id}"));
+        return reasoning_summary_turn(id, &summary).into_iter().collect();
+    }
+
     let msg = if kind == "response_item" {
-        let payload = record.get("payload")?;
-        match value_text(payload, "type")? {
-            "message" => payload,
-            "function_call" | "custom_tool_call" | "local_shell_call" => {
+        let Some(payload) = record.get("payload") else {
+            return Vec::new();
+        };
+        match value_text(payload, "type") {
+            Some("message") => payload,
+            Some("function_call" | "custom_tool_call" | "local_shell_call") => {
                 let id = value_text(payload, "call_id").map(|id| format!("call:{id}"));
-                return turn(id, "Tool call", tool_summary(payload));
+                return turn(id, "Tool call", tool_summary(payload)).into_iter().collect();
             }
-            _ => return None,
+            Some("reasoning") if matches!(provider, "codex" | "sakana") => {
+                let summary = summary_text_from_array(payload.get("summary"));
+                let id = value_text(payload, "id").map(|id| format!("reasoning:{id}"));
+                return reasoning_summary_turn(id, &summary).into_iter().collect();
+            }
+            _ => return Vec::new(),
         }
     } else {
         record.get("message").filter(|msg| msg.is_object()).unwrap_or(record)
     };
-    let role = role_label(value_text(msg, "role").or_else(|| value_text(record, "role")).unwrap_or(kind))?;
+    let Some(role) = role_label(value_text(msg, "role").or_else(|| value_text(record, "role")).unwrap_or(kind)) else {
+        return Vec::new();
+    };
     let id = value_text(record, "uuid").or_else(|| value_text(msg, "id"))
         .or_else(|| value_text(record, "id")).map(str::to_owned);
     let mut text = content(&msg["content"], role == "Assistant");
@@ -546,7 +614,7 @@ fn parse_record(record: &Value, provider: &str) -> Option<Turn> {
     if role == "Assistant" {
         append_tools(&mut text, &msg["tool_calls"]);
     }
-    turn(id, role, text)
+    turn(id, role, text).into_iter().collect()
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -566,8 +634,10 @@ fn redact(text: &str) -> String {
     while pos < bytes.len() {
         let remaining = &bytes[pos..];
         let token = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
-        let (prefix, min) = if remaining.starts_with(b"sk-") {
+        let (prefix, min) = if remaining.starts_with(b"sk-") || remaining.starts_with(b"sk_") {
             (3, 20)
+        } else if remaining.starts_with(b"hyp_") {
+            (4, 16)
         } else if remaining.starts_with(b"gh") && remaining.get(2).is_some_and(|b| b"pousr".contains(b))
             && remaining.get(3) == Some(&b'_')
         {
@@ -984,20 +1054,49 @@ mod tests {
         Ok(())
     }
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ReasoningEnvGuard(Option<std::ffi::OsString>);
+    impl ReasoningEnvGuard {
+        fn set(val: Option<&str>) -> Self {
+            let prev = std::env::var_os("NEMESIS8_SESSION_REASONING_SUMMARIES");
+            unsafe {
+                match val {
+                    Some(v) => std::env::set_var("NEMESIS8_SESSION_REASONING_SUMMARIES", v),
+                    None => std::env::remove_var("NEMESIS8_SESSION_REASONING_SUMMARIES"),
+                }
+            }
+            Self(prev)
+        }
+    }
+    impl Drop for ReasoningEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("NEMESIS8_SESSION_REASONING_SUMMARIES", v),
+                    None => std::env::remove_var("NEMESIS8_SESSION_REASONING_SUMMARIES"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn antigravity_prefers_full_brain_log_and_gemini_accepts_snapshots() -> Result<()> {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = ReasoningEnvGuard::set(None);
         let dir = tempfile::tempdir()?;
         let short = dir.path().join("transcript.jsonl");
         fs::write(&short, "{\"type\":\"USER_INPUT\",\"content\":\"short version\"}\n")?;
         fs::write(dir.path().join("transcript_full.jsonl"), concat!(
             r#"{"type":"USER_INPUT","step_index":0,"content":"<SYSTEM_MESSAGE>hidden</SYSTEM_MESSAGE>"}"#, "\n",
             r#"{"type":"USER_INPUT","step_index":1,"content":"<SYSTEM_MESSAGE>hidden again</SYSTEM_MESSAGE><USER_REQUEST>real request</USER_REQUEST>"}"#, "\n",
-            r#"{"type":"PLANNER_RESPONSE","step_index":2,"content":"visible plan","thinking":"private"}"#, "\n",
+            r#"{"type":"PLANNER_RESPONSE","step_index":2,"content":"visible plan","thinking":"published summary"}"#, "\n",
         ))?;
         assert!(sync_active_session(dir.path(), "antigravity", "id", Some(&short), None)?);
         let export = fs::read_to_string(output(dir.path(), "antigravity", "id", 1))?;
         assert!(export.contains("real request") && export.contains("visible plan"));
-        for omitted in ["short version", "hidden", "private"] {
+        assert!(export.contains("**[Reasoning summary]**:\npublished summary"));
+        for omitted in ["short version", "hidden"] {
             assert!(!export.contains(omitted));
         }
         let gemini = dir.path().join("session.json");
@@ -1131,5 +1230,214 @@ mod tests {
         assert_eq!(bounded("Bearer 1234567890123456", 16), "[REDACTED]");
         assert!(safe_component("..").is_err());
         assert_ne!(safe_component("a/b").unwrap(), safe_component("a%2Fb").unwrap());
+    }
+
+    #[test]
+    fn redacts_hyp_and_sk_underscore_credentials_and_truncates_utf8_cleanly() {
+        let hyp = "hyp_0123456789abcdef";
+        let sk_u = "sk_live_0123456789abcdefgh";
+        assert_eq!(redact(&format!("k1={hyp} k2={sk_u}")), "k1=[REDACTED] k2=[REDACTED]");
+        assert_eq!(redact("hyp_short sk_short"), "hyp_short sk_short");
+
+        // Credentials straddling or right before the 4 KiB reasoning limit redact first.
+        let near_boundary = format!("{}{}", "a".repeat(REASONING_BYTES - 10), hyp);
+        let bounded_cred = bounded(&near_boundary, REASONING_BYTES);
+        assert!(bounded_cred.ends_with("[REDACTED]"));
+        assert!(!bounded_cred.contains("0123456789"));
+
+        // Multibyte UTF-8 near 4 KiB truncates at a char boundary with ellipsis.
+        let utf8_edge = format!("{}🦀tail", "a".repeat(REASONING_BYTES - 2));
+        let truncated = bounded(&utf8_edge, REASONING_BYTES);
+        assert!(truncated.ends_with('…'));
+        assert!(!truncated.contains('🦀'));
+        assert!(truncated.len() <= REASONING_BYTES + '…'.len_utf8());
+    }
+
+    #[test]
+    fn grok_exports_non_empty_rs_summaries_and_omits_tco_empty_and_encrypted() -> Result<()> {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = ReasoningEnvGuard::set(None);
+
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("chat_history.jsonl");
+        fs::write(
+            &src,
+            concat!(
+                r#"{"type":"reasoning","id":"tco_hidden","summary":[{"type":"summary_text","text":"Hidden tco thought"}],"encrypted_content":"CIPHER_TCO"}"#,
+                "\n",
+                r#"{"type":"reasoning","id":"rs_empty","summary":[{"type":"summary_text","text":"   "}],"encrypted_content":"CIPHER_EMPTY"}"#,
+                "\n",
+                r#"{"type":"reasoning","id":"rs_keep","summary":[{"type":"summary_text","text":"First check."},{"type":"summary_text","text":"Second check."}],"encrypted_content":"CIPHER_KEEP"}"#,
+                "\n",
+                r#"{"type":"assistant","content":"Grok final answer"}"#,
+                "\n",
+            ),
+        )?;
+
+        let mut cursor = Cursor::default();
+        let extracted = file_turns(&src, "grok", &mut cursor)?;
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].role, "Reasoning summary");
+        assert_eq!(extracted[0].id.as_deref(), Some("reasoning:rs_keep"));
+        assert_eq!(extracted[0].text, "First check.\n\nSecond check.");
+
+        assert!(sync_active_session(dir.path(), "grok", "g1", Some(&src), None)?);
+        let export = fs::read_to_string(output(dir.path(), "grok", "g1", 1))?;
+        assert!(export.contains("**[Reasoning summary]**:\nFirst check.\n\nSecond check."));
+        assert!(export.contains("Grok final answer"));
+        for omitted in ["Hidden tco thought", "CIPHER_TCO", "CIPHER_EMPTY", "CIPHER_KEEP"] {
+            assert!(!export.contains(omitted));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_and_sakana_export_reasoning_summaries_preserve_id_and_drop_raw_fields() -> Result<()> {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = ReasoningEnvGuard::set(None);
+
+        for provider in ["codex", "sakana"] {
+            let dir = tempfile::tempdir()?;
+            let src = dir.path().join("rollout.jsonl");
+            fs::write(
+                &src,
+                concat!(
+                    r#"{"type":"response_item","payload":{"type":"reasoning","id":"rs_codex_1","summary":[{"type":"summary_text","text":"Alpha rationale"},{"type":"summary_text","text":"Beta rationale"}],"content":[{"type":"reasoning_text","text":"RAW_COT_PRIVATE"}],"encrypted_content":"ENC_SECRET"}}"#,
+                    "\n",
+                    r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Visible reply"}]}}"#,
+                    "\n",
+                ),
+            )?;
+
+            let mut cursor = Cursor::default();
+            let extracted = file_turns(&src, provider, &mut cursor)?;
+            assert_eq!(extracted.len(), 2, "{provider}");
+            assert_eq!(extracted[0].role, "Reasoning summary");
+            assert_eq!(
+                extracted[0].id.as_deref(),
+                Some("reasoning:rs_codex_1"),
+                "Reasoning summary id must not be overwritten for {provider}"
+            );
+            assert_eq!(extracted[0].text, "Alpha rationale\n\nBeta rationale");
+
+            assert!(sync_active_session(dir.path(), provider, "c1", Some(&src), None)?);
+            let export = fs::read_to_string(output(dir.path(), provider, "c1", 1))?;
+            assert!(export.contains("**[Reasoning summary]**:\nAlpha rationale\n\nBeta rationale"));
+            assert!(export.contains("Visible reply"));
+            for omitted in ["RAW_COT_PRIVATE", "ENC_SECRET"] {
+                assert!(!export.contains(omitted));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_emits_separate_reasoning_before_full_assistant_turn_and_supports_thinking_only_step() -> Result<()> {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = ReasoningEnvGuard::set(None);
+
+        let dir = tempfile::tempdir()?;
+        let log = dir.path().join("transcript_full.jsonl");
+        let long_thought = "t".repeat(REASONING_BYTES + 250);
+        let long_reply = format!("{}TAIL_MARKER", "v".repeat(10_500));
+        let step1 = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "thinking": long_thought,
+            "content": long_reply,
+        });
+        let step2 = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "step_index": 2,
+            "thinking": "Thinking only without text or tools",
+        });
+        fs::write(&log, format!("{step1}\n{step2}\n"))?;
+
+        assert!(sync_active_session(dir.path(), "antigravity", "agy1", Some(&log), None)?);
+        let export = fs::read_to_string(output(dir.path(), "antigravity", "agy1", 1))?;
+        let r_pos = export.find("**[Reasoning summary]**:").expect("reasoning heading");
+        let a_pos = export.find("**[Assistant]**:").expect("assistant heading");
+        assert!(r_pos < a_pos, "reasoning summary precedes assistant turn");
+        assert!(export.contains(&format!("{}…", "t".repeat(REASONING_BYTES))));
+        assert!(export.contains("TAIL_MARKER"), "Assistant turn retains full 12 KiB budget");
+        assert!(export.contains("**[Reasoning summary]**:\nThinking only without text or tools"));
+        Ok(())
+    }
+
+    #[test]
+    fn reasoning_summaries_opt_out_skips_export_and_historical_backfill() -> Result<()> {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _env = ReasoningEnvGuard::set(Some("0"));
+
+        // 1. Live file export omits reasoning for Antigravity, Codex, and Grok.
+        let dir = tempfile::tempdir()?;
+        let agy = dir.path().join("transcript_full.jsonl");
+        fs::write(
+            &agy,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"thinking":"Should hide thinking","content":"Visible agy"}"#,
+        )?;
+        assert!(sync_active_session(dir.path(), "antigravity", "a0", Some(&agy), None)?);
+        let agy_out = fs::read_to_string(output(dir.path(), "antigravity", "a0", 1))?;
+        assert!(agy_out.contains("Visible agy") && !agy_out.contains("Should hide thinking"));
+
+        let grok = dir.path().join("chat_history.jsonl");
+        fs::write(
+            &grok,
+            concat!(
+                r#"{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Hidden grok rationale"}]}"#,
+                "\n",
+                r#"{"type":"assistant","content":"Visible grok"}"#,
+                "\n",
+            ),
+        )?;
+        assert!(sync_active_session(dir.path(), "grok", "g0", Some(&grok), None)?);
+        let grok_out = fs::read_to_string(output(dir.path(), "grok", "g0", 1))?;
+        assert!(grok_out.contains("Visible grok") && !grok_out.contains("Hidden grok rationale"));
+
+        // 2. Historical backfill respects case-insensitive "FALSE".
+        drop(_env);
+        let _env_false = ReasoningEnvGuard::set(Some("FALSE"));
+        let home = dir.path().join("home");
+        let sess_dir = home.join(".codex/sessions/2026");
+        let workspace = dir.path().join("proj");
+        fs::create_dir_all(&sess_dir)?;
+        fs::create_dir_all(&workspace)?;
+        let sid = "019cd9b9-3ed0-7860-80f9-ba500208bdde";
+        let rollout = sess_dir.join(format!("rollout-2026-12-03T10-00-00-{sid}.jsonl"));
+        fs::write(
+            &rollout,
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::json!({
+                    "type": "session_meta",
+                    "payload": { "id": sid, "cwd": "/workspace/proj" }
+                }),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "reasoning",
+                        "id": "rs_backfill",
+                        "summary": [{"type": "summary_text", "text": "Opted out backfill rationale"}]
+                    }
+                }),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Backfilled visible reply"}]
+                    }
+                }),
+            ),
+        )?;
+
+        assert_eq!(
+            backfill_workspace_sessions(&home, &workspace, None, "/workspace/proj", 4),
+            1
+        );
+        let exported = fs::read_to_string(output(&workspace, "codex", sid, 1))?;
+        assert!(exported.contains("Backfilled visible reply"));
+        assert!(!exported.contains("Opted out backfill rationale"));
+        Ok(())
     }
 }

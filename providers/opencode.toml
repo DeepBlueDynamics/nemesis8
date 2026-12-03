@@ -11,7 +11,7 @@ binary = "opencode"
 install_package = "opencode-ai"
 # Shown under the model picker: the listed models are local Ollama only; any
 # other model can be selected from inside opencode itself.
-picker_hint = "Listed = local + Ollama cloud models. Not here? Pick any model inside opencode (Ctrl+P → Models)."
+picker_hint = "Ollama and configured hosted models. More models are available inside OpenCode (Ctrl+P → Models)."
 
 [provider.install]
 kind = "npm"
@@ -28,6 +28,7 @@ format = "json"
 filename = "opencode.json"
 mcp_key = "mcp"
 mcp_http_style = "opencode"
+overlay_env = "OPENCODE_CONFIG_CONTENT"
 
 # Base config merged into opencode.json every session: a custom Ollama provider
 # pointing at the host daemon. entry.rs adds provider.ollama.models (the live
@@ -87,6 +88,75 @@ cloud_recommendations_path = "/api/experimental/model-recommendations"
 cloud_required_capability = "completion"
 cloud_include_base_aliases = true
 cloud_models_env = "NEMESIS8_OLLAMA_CLOUD_MODELS"
+
+# Credential-gated hosted models surfaced independently of Ollama and delivered
+# with `{env:KEY}` references via overlay_env (`OPENCODE_CONFIG_CONTENT`).
+[[provider.credentialed_models]]
+provider_id = "bedrock-runtime"
+name = "Amazon Bedrock"
+npm = "@ai-sdk/openai-compatible"
+credential_env = "AWS_BEARER_TOKEN_BEDROCK"
+base_url_template = "https://bedrock-runtime.{region}.amazonaws.com/openai/v1"
+region_env_chain = ["AWS_BEDROCK_REGION", "AWS_REGION"]
+default_region = "us-west-2"
+allowed_regions = [
+  "us-east-1", "us-east-2", "us-west-1", "us-west-2",
+  "ca-central-1", "ca-west-1",
+  "eu-central-1", "eu-central-2", "eu-north-1", "eu-south-1", "eu-south-2",
+  "eu-west-1", "eu-west-2", "eu-west-3",
+  "ap-east-2", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3",
+  "ap-south-1", "ap-south-2",
+  "ap-southeast-1", "ap-southeast-2", "ap-southeast-3", "ap-southeast-4",
+  "ap-southeast-5", "ap-southeast-6", "ap-southeast-7",
+  "il-central-1", "af-south-1", "mx-central-1", "sa-east-1",
+]
+
+[[provider.credentialed_models.models]]
+id = "global.amazon.ergo-1.0"
+name = "Ergo 1.0"
+picker_label = "bedrock-runtime/global.amazon.ergo-1.0 (Bedrock)"
+context_limit = 1048568
+output_limit = 32768
+output_limit_env = "NEMESIS8_BEDROCK_ERGO_MAX_OUTPUT_TOKENS"
+output_limit_min = 8192
+output_limit_max = 131072
+tool_call = true
+input_modalities = ["text"]
+output_modalities = ["text"]
+options = { reasoningEffort = "medium" }
+
+[[provider.credentialed_models.models]]
+id = "us.amazon.ergo-1.0"
+name = "Ergo 1.0 (US)"
+picker_label = "bedrock-runtime/us.amazon.ergo-1.0 (Bedrock US)"
+allowed_regions = ["us-east-1", "us-east-2", "us-west-1", "us-west-2"]
+context_limit = 1048568
+output_limit = 32768
+output_limit_env = "NEMESIS8_BEDROCK_ERGO_MAX_OUTPUT_TOKENS"
+output_limit_min = 8192
+output_limit_max = 131072
+tool_call = true
+input_modalities = ["text"]
+output_modalities = ["text"]
+options = { reasoningEffort = "medium" }
+
+[[provider.credentialed_models]]
+provider_id = "boundless"
+name = "Boundless"
+npm = "@ai-sdk/openai-compatible"
+credential_env = "BOUNDLESS_API_KEY"
+base_url = "https://api.inference.boundless.network/v1"
+
+[[provider.credentialed_models.models]]
+id = "amazon/ergo"
+name = "Amazon Ergo"
+picker_label = "boundless/amazon/ergo (Boundless)"
+context_limit = 1048576
+output_limit = 131072
+tool_call = true
+reasoning = true
+input_modalities = ["text"]
+output_modalities = ["text"]
 
 [provider.api_keys]
 # Multi-provider: opencode reads its own env keys (forwarded by build_env) /

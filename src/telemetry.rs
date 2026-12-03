@@ -3,6 +3,17 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Per-file tail cursor tracking the last observed metadata alongside the byte
+/// offset actually consumed (`consumed_len <= observed_len`). Separating
+/// `observed_len` from `consumed_len` keeps truncation/replacement checks
+/// anchored to actual file size while incremental reads resume from `consumed_len`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCursor {
+    pub mtime: Option<std::time::SystemTime>,
+    pub observed_len: u64,
+    pub consumed_len: u64,
+}
+
 #[derive(Clone)]
 pub struct TelemetryState {
     pub index: Arc<Mutex<EventIndex>>,
@@ -16,11 +27,11 @@ pub struct TelemetryState {
     /// pre-upgrade writer that targets it.
     pub events_path: PathBuf,
     pub sibling_path: PathBuf,
-    /// (mtime, size) of every event file seen last refresh, keyed by path.
-    /// Replaces the four fixed main/sibling guards: change detection, the
-    /// first-load flag (`is_empty`), and per-file growth cursors all key off
-    /// this map so an arbitrary number of per-agent files is handled uniformly.
-    pub file_states: Arc<Mutex<std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, u64)>>>,
+    /// `FileCursor` (mtime, observed size, consumed offset) of every event file
+    /// seen last refresh, keyed by path. Replaces the four fixed main/sibling
+    /// guards: change detection, first-load flag (`is_empty`), and per-file
+    /// cursors all key off this map uniformly across per-agent files.
+    pub file_states: Arc<Mutex<std::collections::HashMap<PathBuf, FileCursor>>>,
     pub cap: usize,
     pub broadcast_tx: tokio::sync::broadcast::Sender<serde_json::Value>,
     pub token_cache: Arc<Mutex<std::collections::HashMap<String, (std::time::SystemTime, u64)>>>,
@@ -199,29 +210,53 @@ impl TelemetryState {
 
         let mut states = self.file_states.lock().unwrap_or_else(|p| p.into_inner());
         let first_load = states.is_empty();
+        let is_sibling = |p: &Path| p.to_string_lossy().ends_with(".jsonl.1");
 
-        // Detect change and collect per-file growth ranges for the search store
-        // + SSE broadcast. A file that newly appears after start-up grows from
-        // 0 so its whole content is streamed.
+        // Detect change and collect per-file read ranges for incremental ring +
+        // search-store ingestion and SSE broadcast. Full rebuilds only run on
+        // initial load, truncation/rotation, equal-size replacement, file
+        // disappearance, or rotated sibling updates.
         let mut changed = false;
+        let mut needs_full_rebuild = first_load;
         let mut growth: Vec<(PathBuf, u64, u64)> = Vec::new();
         for (p, mt, sz) in &current {
             match states.get(p) {
-                Some((omt, osz)) => {
-                    if omt != mt || *osz != *sz {
+                Some(prev) => {
+                    if prev.mtime != *mt || prev.observed_len != *sz {
                         changed = true;
                     }
-                    if *sz > *osz {
-                        growth.push((p.clone(), *osz, *sz));
-                    } else if *sz < *osz {
-                        // Rotation/truncation: re-stream from the start.
+                    if prev.mtime.is_some() && mt.is_none() {
+                        needs_full_rebuild = true;
+                    } else if *sz > prev.observed_len {
+                        if is_sibling(p) {
+                            needs_full_rebuild = true;
+                        }
+                        growth.push((p.clone(), prev.consumed_len, *sz));
+                    } else if *sz < prev.observed_len {
+                        // Rotation/truncation: rebuild and re-stream new file from 0.
+                        needs_full_rebuild = true;
                         if *sz > 0 {
+                            growth.push((p.clone(), 0, *sz));
+                        }
+                    } else if prev.mtime != *mt && *sz > 0 {
+                        if prev.consumed_len < *sz {
+                            // Trailing fragment edited/completed in place at equal size.
+                            if is_sibling(p) {
+                                needs_full_rebuild = true;
+                            }
+                            growth.push((p.clone(), prev.consumed_len, *sz));
+                        } else {
+                            // Equal-size replacement of a complete file.
+                            needs_full_rebuild = true;
                             growth.push((p.clone(), 0, *sz));
                         }
                     }
                 }
                 None => {
                     changed = true;
+                    if mt.is_some() && is_sibling(p) {
+                        needs_full_rebuild = true;
+                    }
                     if *sz > 0 && !first_load {
                         growth.push((p.clone(), 0, *sz));
                     }
@@ -229,79 +264,201 @@ impl TelemetryState {
             }
         }
         // A file that disappeared (dir pruned) also counts as a change so the
-        // ring rebuilds without it.
+        // ring and search store rebuild without it.
         if states.keys().any(|k| !current.iter().any(|(p, _, _)| p == k)) {
             changed = true;
+            needs_full_rebuild = true;
         }
 
         if !changed {
             return;
         }
 
-        // Rebuild the ring from every file's tail, oldest file first, so the
-        // newest events are the ones the ring keeps (see ring_load_order).
-        let is_sibling = |p: &Path| p.to_string_lossy().ends_with(".jsonl.1");
-        let mut new_index = EventIndex::new(self.cap);
-        for p in ring_load_order(&current, &self.events_path, std::time::SystemTime::now()) {
-            let _ = read_tail_into_index(&mut new_index, &p, self.cap);
-        }
-
-        let mut index_guard = self.index.lock().unwrap_or_else(|p| p.into_inner());
-        *index_guard = new_index;
-
-        // Re-inject host-synthesized events (tool_call) that the fresh
-        // disk-built index doesn't contain — otherwise they'd vanish within a
-        // second of being synthesized.
-        {
-            let buf = self.synthetic.lock().unwrap_or_else(|p| p.into_inner());
-            for e in buf.iter() {
-                index_guard.ingest_value(e.clone());
-            }
-        }
-
-        if first_load {
-            // First refresh after start: bulk-load the whole history into the
-            // search store (siblings first — the OLDER events — then live).
-            // One base build per file, never O(n²).
-            let mut store = self.event_store.lock().unwrap_or_else(|p| p.into_inner());
-            if store.is_empty() {
-                let mut loaded = 0usize;
-                for (p, mt, _) in &current {
-                    if mt.is_some() && is_sibling(p) {
-                        loaded += store.ingest_file(p).unwrap_or(0);
-                    }
-                }
-                for (p, mt, _) in &current {
-                    if mt.is_some() && !is_sibling(p) {
-                        loaded += store.ingest_file(p).unwrap_or(0);
-                    }
-                }
-                if loaded > 0 {
-                    tracing::info!(docs = loaded, "event search store loaded (lume)");
-                }
-            }
-        } else if !growth.is_empty() {
-            // Incremental: stream each file's new byte range into the search
-            // store and out over SSE. Glued JSON objects (two containers' or a
-            // writer-vs-monitor race wrote without a clean newline) are split
-            // defensively so neither event is lost.
-            let mut store = self.event_store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut partial_cursors: std::collections::HashMap<PathBuf, u64> =
+            std::collections::HashMap::new();
+        let mut incremental_events: Vec<serde_json::Value> = Vec::new();
+        if !first_load && !growth.is_empty() {
             for (p, start, end) in &growth {
-                if let Ok(chunk) = read_range(p, *start, *end) {
-                    for line in chunk.lines() {
-                        for v in parse_jsonl_fragment(line) {
-                            store.ingest_value(v.clone());
-                            let _ = self.broadcast_tx.send(v);
-                        }
+                match read_growth_events(p, *start, *end) {
+                    Ok((events, consumed_end)) => {
+                        incremental_events.extend(events);
+                        partial_cursors.insert(p.clone(), consumed_end);
+                    }
+                    Err(_) => {
+                        // Transient read failure or mid-read shrink: fall back to full rebuild.
+                        needs_full_rebuild = true;
                     }
                 }
+            }
+        }
+
+        if needs_full_rebuild {
+            let rebuilt_cursors = self.rebuild_from_disk(&current, &states, first_load);
+            if !first_load {
+                for v in incremental_events {
+                    let _ = self.broadcast_tx.send(v);
+                }
+            }
+            *states = current
+                .into_iter()
+                .map(|(p, _, _)| {
+                    let cursor = rebuilt_cursors
+                        .get(&p)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            states.get(&p).cloned().unwrap_or(FileCursor {
+                                mtime: None,
+                                observed_len: 0,
+                                consumed_len: 0,
+                            })
+                        });
+                    (p, cursor)
+                })
+                .collect();
+            return;
+        }
+
+        if !incremental_events.is_empty() {
+            let mut index_guard = self.index.lock().unwrap_or_else(|p| p.into_inner());
+            let mut store = self.event_store.lock().unwrap_or_else(|p| p.into_inner());
+            for v in &incremental_events {
+                index_guard.ingest_value(v.clone());
+                store.ingest_value(v.clone());
+            }
+            drop(store);
+            drop(index_guard);
+            for v in incremental_events {
+                let _ = self.broadcast_tx.send(v);
             }
         }
 
         *states = current
             .into_iter()
-            .map(|(p, mt, sz)| (p, (mt, sz)))
+            .map(|(p, mt, sz)| {
+                let cursor = if let Some(&consumed_len) = partial_cursors.get(&p) {
+                    FileCursor {
+                        mtime: mt,
+                        observed_len: sz,
+                        consumed_len,
+                    }
+                } else if sz == 0 {
+                    FileCursor {
+                        mtime: mt,
+                        observed_len: 0,
+                        consumed_len: 0,
+                    }
+                } else if let Some(prev) = states.get(&p) {
+                    prev.clone()
+                } else {
+                    FileCursor {
+                        mtime: mt,
+                        observed_len: sz,
+                        consumed_len: sz,
+                    }
+                };
+                (p, cursor)
+            })
             .collect();
+    }
+
+    /// Rebuild `index` and `event_store` from `&current`, skipping any
+    /// incomplete trailing bytes beyond `consumed_len`, and re-inject
+    /// `synthetic` into both. Files that fail to read preserve `prev_states`.
+    fn rebuild_from_disk(
+        &self,
+        current: &[(PathBuf, Option<std::time::SystemTime>, u64)],
+        prev_states: &std::collections::HashMap<PathBuf, FileCursor>,
+        first_load: bool,
+    ) -> std::collections::HashMap<PathBuf, FileCursor> {
+        let is_sibling = |p: &Path| p.to_string_lossy().ends_with(".jsonl.1");
+        let empty_cursor = || FileCursor {
+            mtime: None,
+            observed_len: 0,
+            consumed_len: 0,
+        };
+        let preserve_prev = |p: &Path| prev_states.get(p).cloned().unwrap_or_else(empty_cursor);
+
+        let mut cursors: std::collections::HashMap<PathBuf, FileCursor> =
+            std::collections::HashMap::new();
+        let mut failed_reads: std::collections::HashSet<PathBuf> =
+            std::collections::HashSet::new();
+
+        for (p, mt, _) in current {
+            if mt.is_none() {
+                cursors.insert(p.clone(), empty_cursor());
+                continue;
+            }
+            match compute_file_cursor(p) {
+                Ok(c) => {
+                    cursors.insert(p.clone(), c);
+                }
+                Err(_) => {
+                    failed_reads.insert(p.clone());
+                    cursors.insert(p.clone(), preserve_prev(p));
+                }
+            }
+        }
+
+        // Rebuild the bounded ring from every readable file's tail up to its
+        // `consumed_len`, oldest file first so newest events win.
+        let mut new_index = EventIndex::new(self.cap);
+        for p in ring_load_order(current, &self.events_path, std::time::SystemTime::now()) {
+            if failed_reads.contains(&p) {
+                continue;
+            }
+            let limit = cursors.get(&p).map(|c| c.consumed_len).unwrap_or(0);
+            if read_tail_into_index(&mut new_index, &p, self.cap, limit).is_err() {
+                failed_reads.insert(p.clone());
+                cursors.insert(p.clone(), preserve_prev(&p));
+            }
+        }
+
+        // Rebuild the search store across siblings first, then live files,
+        // respecting each file's `consumed_len`.
+        let mut new_store = crate::event_store::EventStore::new();
+        let mut loaded = 0usize;
+        for want_sibling in [true, false] {
+            for (p, mt, _) in current {
+                if mt.is_none()
+                    || is_sibling(p) != want_sibling
+                    || failed_reads.contains(p)
+                {
+                    continue;
+                }
+                let (consumed_len, observed_len) = cursors
+                    .get(p)
+                    .map(|c| (c.consumed_len, c.observed_len))
+                    .unwrap_or((0, 0));
+                match ingest_file_prefix_into_store(&mut new_store, p, consumed_len, observed_len) {
+                    Ok(n) => loaded += n,
+                    Err(_) => {
+                        failed_reads.insert(p.clone());
+                        cursors.insert(p.clone(), preserve_prev(p));
+                    }
+                }
+            }
+        }
+        // Swap index + store atomically in documented lock order (index → store → synthetic)
+        // and re-inject host-synthesized tool_call events into both.
+        let mut index_guard = self.index.lock().unwrap_or_else(|p| p.into_inner());
+        let mut store_guard = self.event_store.lock().unwrap_or_else(|p| p.into_inner());
+        let buf = self.synthetic.lock().unwrap_or_else(|p| p.into_inner());
+
+        *index_guard = new_index;
+        for e in buf.iter() {
+            index_guard.ingest_value(e.clone());
+        }
+
+        *store_guard = new_store;
+        for e in buf.iter() {
+            store_guard.ingest_value(e.clone());
+        }
+
+        if first_load && loaded > 0 {
+            tracing::info!(docs = loaded, "event search store loaded (lume)");
+        }
+
+        cursors
     }
 }
 
@@ -375,24 +532,180 @@ fn parse_jsonl_fragment(line: &str) -> Vec<serde_json::Value> {
     out
 }
 
-fn read_range(path: &Path, start: u64, end: u64) -> std::io::Result<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path)?;
-    f.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; (end - start) as usize];
-    f.read_exact(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+const MAX_PARTIAL_TRAILING_BYTES: usize = 1024 * 1024;
+
+/// Split `buf` (starting at byte offset `base_offset`) into
+/// `(consumed_slice, consumed_end_offset)`. Holds back an incomplete trailing
+/// line without `\n` within `MAX_PARTIAL_TRAILING_BYTES` so the next refresh
+/// completes it instead of dropping or half-parsing a torn concurrent write.
+fn split_consumed_prefix(base_offset: u64, buf: &[u8]) -> (&[u8], u64) {
+    let end = base_offset + buf.len() as u64;
+    let rem_start = match buf.iter().rposition(|&b| b == b'\n') {
+        Some(idx) => idx + 1,
+        None => 0,
+    };
+    let rem = &buf[rem_start..];
+    if rem.is_empty() {
+        return (buf, end);
+    }
+    let rem_str = String::from_utf8_lossy(rem);
+    let trimmed = rem_str.trim();
+    if trimmed.is_empty()
+        || serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+        || rem.len() > MAX_PARTIAL_TRAILING_BYTES
+    {
+        (buf, end)
+    } else {
+        (&buf[..rem_start], base_offset + rem_start as u64)
+    }
 }
 
-fn read_tail_into_index(index: &mut EventIndex, path: &Path, cap: usize) -> std::io::Result<()> {
+/// Inspect `path` on disk to determine `(mtime, observed_len, consumed_len)`
+/// using `split_consumed_prefix` on the trailing bytes.
+fn compute_file_cursor(path: &Path) -> std::io::Result<FileCursor> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
-    let size = f.metadata()?.len();
+    let meta = f.metadata()?;
+    let mtime = Some(meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+    let size = meta.len();
+    if size == 0 {
+        return Ok(FileCursor {
+            mtime,
+            observed_len: 0,
+            consumed_len: 0,
+        });
+    }
+
+    // Fast path: files ending with `\n` consume all bytes without scanning up to 1 MiB.
+    f.seek(SeekFrom::Start(size - 1))?;
+    let mut probe = Vec::new();
+    f.read_to_end(&mut probe)?;
+    if probe.as_slice() == b"\n" {
+        return Ok(FileCursor {
+            mtime,
+            observed_len: size,
+            consumed_len: size,
+        });
+    }
+
+    let meta = f.metadata()?;
+    let mut mtime = Some(meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+    let size = meta.len();
+    if size == 0 {
+        return Ok(FileCursor {
+            mtime,
+            observed_len: 0,
+            consumed_len: 0,
+        });
+    }
+    let tail_start = size.saturating_sub((MAX_PARTIAL_TRAILING_BYTES + 1) as u64);
+    f.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = Vec::new();
+    f.read_to_end(&mut tail)?;
+    let observed_len = tail_start + tail.len() as u64;
+    if observed_len < size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "event file shrunk while inspecting cursor",
+        ));
+    }
+    if observed_len != size {
+        if let Ok(m) = f.metadata() {
+            mtime = Some(m.modified().unwrap_or(std::time::UNIX_EPOCH));
+        }
+    }
+    let (_, consumed_len) = split_consumed_prefix(tail_start, &tail);
+    Ok(FileCursor {
+        mtime,
+        observed_len,
+        consumed_len,
+    })
+}
+
+/// Bulk-load `[0..consumed_len)` of `path` into `store` (using `ingest_file`
+/// for single-pass BM25 base build when there is no unconsumed trailing fragment).
+fn ingest_file_prefix_into_store(
+    store: &mut crate::event_store::EventStore,
+    path: &Path,
+    consumed_len: u64,
+    observed_len: u64,
+) -> std::io::Result<usize> {
+    use std::io::{BufRead, Read};
+    if consumed_len == 0 {
+        return Ok(0);
+    }
+    let f = std::fs::File::open(path)?;
+    if consumed_len == observed_len && f.metadata()?.len() == observed_len {
+        return store.ingest_file(path);
+    }
+    let before = store.len();
+    let reader = std::io::BufReader::new(f.take(consumed_len));
+    for line in reader.lines() {
+        let line = line?;
+        for v in parse_jsonl_fragment(&line) {
+            store.ingest_value(v);
+        }
+    }
+    Ok(store.len().saturating_sub(before))
+}
+
+/// Read newly appended bytes `[start..end)` from `path`, returning parsed JSON
+/// events and the byte offset actually consumed. If the slice ends mid-line
+/// with an incomplete JSON fragment (< 1 MiB), holds the cursor at the start of
+/// that trailing line so the next refresh completes it instead of dropping a
+/// torn concurrent write.
+fn read_growth_events(
+    path: &Path,
+    start: u64,
+    end: u64,
+) -> std::io::Result<(Vec<serde_json::Value>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    if end <= start {
+        return Ok((Vec::new(), start));
+    }
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(start))?;
+    let expected = (end - start) as usize;
+    let mut buf = Vec::with_capacity(expected);
+    f.take(end - start).read_to_end(&mut buf)?;
+    if buf.len() < expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "event file truncated during incremental read",
+        ));
+    }
+
+    let (consumed, consumed_end) = split_consumed_prefix(start, &buf);
+    let mut events = Vec::new();
+    if !consumed.is_empty() {
+        let chunk = String::from_utf8_lossy(consumed);
+        for line in chunk.lines() {
+            events.extend(parse_jsonl_fragment(line));
+        }
+    }
+    Ok((events, consumed_end))
+}
+
+fn read_tail_into_index(
+    index: &mut EventIndex,
+    path: &Path,
+    cap: usize,
+    max_len: u64,
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    if max_len == 0 {
+        return Ok(());
+    }
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len().min(max_len);
+    if size == 0 {
+        return Ok(());
+    }
     let window = (cap as u64).saturating_mul(256).min(32 * 1024 * 1024);
     let start = size.saturating_sub(window);
     f.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)?;
+    let mut bytes = Vec::with_capacity((size - start) as usize);
+    f.take(size - start).read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes);
     let body: &str = if start > 0 {
         text.find('\n').map(|i| &text[i + 1..]).unwrap_or("")
@@ -1057,6 +1370,478 @@ mod tests {
         dedup.sort();
         dedup.dedup();
         assert_eq!(dedup.len(), found.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn isolated_telemetry_state(label: &str, cap: usize) -> (PathBuf, TelemetryState) {
+        let dir = std::env::temp_dir().join(format!(
+            "n8-telemetry-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = TelemetryState::new(cap);
+        state.monitor_dir = dir.clone();
+        state.events_path = dir.join("events.jsonl");
+        state.sibling_path = dir.join("events.jsonl.1");
+        (dir, state)
+    }
+
+    fn append_bytes(path: &Path, data: &[u8]) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        f.write_all(data).unwrap();
+    }
+
+    fn drain_broadcast_ts(rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>) -> Vec<u64> {
+        let mut out = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(v) => out.push(v["ts"].as_u64().unwrap()),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                Err(e) => panic!("unexpected broadcast recv error: {e:?}"),
+            }
+        }
+        out
+    }
+
+    fn index_timestamps(state: &TelemetryState) -> Vec<u64> {
+        let guard = state.index.lock().unwrap();
+        guard
+            .query(&crate::event_index::EventQuery::default())
+            .into_iter()
+            .map(|e| e.ts)
+            .collect()
+    }
+
+    #[test]
+    fn refresh_appends_incrementally_across_files_without_rebuilding_ring() {
+        let (dir, state) = isolated_telemetry_state("inc", 100);
+        let per_agent = dir.join("events.n8-alpha.jsonl");
+        std::fs::write(
+            &state.events_path,
+            b"{\"kind\":\"fs\",\"ts\":1,\"path\":\"/init-main\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &per_agent,
+            b"{\"kind\":\"fs\",\"ts\":2,\"agent_id\":\"n8-alpha\",\"path\":\"/init-alpha\"}\n",
+        )
+        .unwrap();
+
+        state.refresh();
+        assert_eq!(state.index.lock().unwrap().len(), 2);
+        assert_eq!(state.event_store.lock().unwrap().len(), 2);
+
+        state.ingest_synthetic(vec![json!({
+            "kind": "tool_call",
+            "ts": 3,
+            "tool": "synthetic-tool"
+        })]);
+        // Only survives if refresh() does NOT rebuild *index_guard from disk.
+        state.index.lock().unwrap().ingest_value(json!({
+            "kind": "fs",
+            "ts": 4,
+            "path": "/in-memory-marker"
+        }));
+
+        let mut rx = state.broadcast_tx.subscribe();
+        append_bytes(
+            &state.events_path,
+            b"{\"kind\":\"fs\",\"ts\":5,\"path\":\"/appended-main\"}\n",
+        );
+        append_bytes(
+            &per_agent,
+            b"{\"kind\":\"fs\",\"ts\":6,\"agent_id\":\"n8-alpha\",\"path\":\"/appended-alpha\"}\n",
+        );
+
+        state.refresh();
+
+        let mut ts = index_timestamps(&state);
+        ts.sort_unstable();
+        assert_eq!(ts, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(state.event_store.lock().unwrap().len(), 5);
+
+        let mut bcast = drain_broadcast_ts(&mut rx);
+        bcast.sort_unstable();
+        assert_eq!(bcast, vec![5, 6]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_holds_partial_trailing_line_until_completed() {
+        let (dir, state) = isolated_telemetry_state("partial", 100);
+        let line1 = "{\"kind\":\"fs\",\"ts\":10,\"path\":\"/first\"}\n";
+        std::fs::write(&state.events_path, line1.as_bytes()).unwrap();
+
+        state.refresh();
+        assert_eq!(state.index.lock().unwrap().len(), 1);
+        assert_eq!(state.event_store.lock().unwrap().len(), 1);
+
+        let mut rx = state.broadcast_tx.subscribe();
+        let complete2 = "{\"kind\":\"fs\",\"ts\":11,\"path\":\"/second\"}\n";
+        let partial_head = "{\"kind\":\"fs\",\"ts\":12,";
+        let expected_cursor = (line1.len() + complete2.len()) as u64;
+        let expected_observed = expected_cursor + partial_head.len() as u64;
+        append_bytes(
+            &state.events_path,
+            format!("{complete2}{partial_head}").as_bytes(),
+        );
+
+        state.refresh();
+        assert_eq!(state.index.lock().unwrap().len(), 2);
+        assert_eq!(state.event_store.lock().unwrap().len(), 2);
+        assert_eq!(drain_broadcast_ts(&mut rx), vec![11]);
+        let held = state
+            .file_states
+            .lock()
+            .unwrap()
+            .get(&state.events_path)
+            .cloned();
+        assert!(matches!(
+            held,
+            Some(FileCursor { mtime: Some(_), observed_len, consumed_len })
+                if observed_len == expected_observed && consumed_len == expected_cursor
+        ));
+
+        // Repeating refresh while trailing line is still incomplete must not
+        // duplicate ts=11 or advance the cursor past complete2.
+        state.refresh();
+        assert_eq!(state.index.lock().unwrap().len(), 2);
+        assert_eq!(state.event_store.lock().unwrap().len(), 2);
+        assert!(drain_broadcast_ts(&mut rx).is_empty());
+        let held_repeat = state
+            .file_states
+            .lock()
+            .unwrap()
+            .get(&state.events_path)
+            .cloned();
+        assert_eq!(held_repeat, held);
+
+        append_bytes(&state.events_path, b"\"path\":\"/third\"}\n");
+        state.refresh();
+        let mut ts = index_timestamps(&state);
+        ts.sort_unstable();
+        assert_eq!(ts, vec![10, 11, 12]);
+        assert_eq!(state.event_store.lock().unwrap().len(), 3);
+        assert_eq!(drain_broadcast_ts(&mut rx), vec![12]);
+
+        let eof_len = std::fs::metadata(&state.events_path).unwrap().len();
+        let final_state = state
+            .file_states
+            .lock()
+            .unwrap()
+            .get(&state.events_path)
+            .cloned();
+        assert!(matches!(
+            final_state,
+            Some(FileCursor { mtime: Some(_), observed_len, consumed_len })
+                if observed_len == eof_len && consumed_len == eof_len
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_rebuilds_cleanly_after_truncation_or_rotation() {
+        let (dir, state) = isolated_telemetry_state("truncate", 100);
+        let initial = concat!(
+            "{\"kind\":\"fs\",\"ts\":21,\"path\":\"/pre-truncation-padded-one-00001\"}\n",
+            "{\"kind\":\"fs\",\"ts\":22,\"path\":\"/pre-truncation-padded-two-00002\"}\n",
+            "{\"kind\":\"fs\",\"ts\":23,\"path\":\"/pre-truncation-padded-three-003\"}\n",
+        );
+        std::fs::write(&state.events_path, initial.as_bytes()).unwrap();
+        state.ingest_synthetic(vec![json!({
+            "kind": "tool_call",
+            "ts": 99,
+            "tool": "keep-me"
+        })]);
+
+        state.refresh();
+        assert_eq!(state.index.lock().unwrap().len(), 4);
+
+        let mut rx = state.broadcast_tx.subscribe();
+        let smaller = "{\"kind\":\"fs\",\"ts\":30,\"path\":\"/post\"}\n";
+        assert!(smaller.len() < initial.len());
+        std::fs::write(&state.events_path, smaller.as_bytes()).unwrap();
+
+        state.refresh();
+        let mut ts = index_timestamps(&state);
+        ts.sort_unstable();
+        assert_eq!(ts, vec![30, 99]);
+        assert_eq!(drain_broadcast_ts(&mut rx), vec![30]);
+
+        // Truncating completely to 0 bytes must rebuild to synthetic-only cleanly.
+        std::fs::write(&state.events_path, b"").unwrap();
+        state.refresh();
+        assert_eq!(index_timestamps(&state), vec![99]);
+        assert!(drain_broadcast_ts(&mut rx).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_load_holds_partial_trailing_line_and_completes_on_next_refresh() {
+        let (dir, state) = isolated_telemetry_state("first-partial", 100);
+        let line1 = "{\"kind\":\"fs\",\"ts\":101,\"path\":\"/first-load-ok\"}\n";
+        let partial_head = "{\"kind\":\"fs\",\"ts\":102,";
+        std::fs::write(
+            &state.events_path,
+            format!("{line1}{partial_head}").as_bytes(),
+        )
+        .unwrap();
+
+        let per_agent = dir.join("events.n8-partial-only.jsonl");
+        let solo_head = "{\"kind\":\"fs\",\"ts\":103,";
+        std::fs::write(&per_agent, solo_head.as_bytes()).unwrap();
+
+        state.refresh();
+        assert_eq!(index_timestamps(&state), vec![101]);
+        assert_eq!(state.event_store.lock().unwrap().len(), 1);
+
+        let states = state.file_states.lock().unwrap().clone();
+        let main_cursor = states.get(&state.events_path).cloned().unwrap();
+        assert!(main_cursor.mtime.is_some());
+        assert_eq!(main_cursor.consumed_len, line1.len() as u64);
+        assert_eq!(
+            main_cursor.observed_len,
+            (line1.len() + partial_head.len()) as u64
+        );
+        assert!(main_cursor.consumed_len < main_cursor.observed_len);
+
+        let solo_cursor = states.get(&per_agent).cloned().unwrap();
+        assert!(solo_cursor.mtime.is_some());
+        assert_eq!(solo_cursor.consumed_len, 0);
+        assert_eq!(solo_cursor.observed_len, solo_head.len() as u64);
+
+        let mut rx = state.broadcast_tx.subscribe();
+        append_bytes(&state.events_path, b"\"path\":\"/completed-after-first\"}\n");
+        append_bytes(&per_agent, b"\"path\":\"/solo-completed\"}\n");
+
+        state.refresh();
+        let mut ts = index_timestamps(&state);
+        ts.sort_unstable();
+        assert_eq!(ts, vec![101, 102, 103]);
+
+        let store = state.event_store.lock().unwrap();
+        assert_eq!(store.len(), 3);
+        assert_eq!(
+            store
+                .search("completed-after-first", &[], None, None, 10)
+                .len(),
+            1
+        );
+        assert_eq!(store.search("solo-completed", &[], None, None, 10).len(), 1);
+        drop(store);
+
+        let mut bcast = drain_broadcast_ts(&mut rx);
+        bcast.sort_unstable();
+        assert_eq!(bcast, vec![102, 103]);
+
+        let main_eof = std::fs::metadata(&state.events_path).unwrap().len();
+        let solo_eof = std::fs::metadata(&per_agent).unwrap().len();
+        let final_states = state.file_states.lock().unwrap();
+        assert_eq!(
+            final_states.get(&state.events_path).map(|c| (c.observed_len, c.consumed_len)),
+            Some((main_eof, main_eof))
+        );
+        assert_eq!(
+            final_states.get(&per_agent).map(|c| (c.observed_len, c.consumed_len)),
+            Some((solo_eof, solo_eof))
+        );
+        drop(final_states);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn equal_size_replacement_updates_index_event_store_and_broadcast() {
+        let (dir, state) = isolated_telemetry_state("equal-replace", 100);
+        let v1 = "{\"kind\":\"fs\",\"ts\":201,\"path\":\"/oldalpha\"}\n";
+        let v2 = "{\"kind\":\"fs\",\"ts\":202,\"path\":\"/newbravo\"}\n";
+        assert_eq!(v1.len(), v2.len());
+
+        std::fs::write(&state.events_path, v1.as_bytes()).unwrap();
+        state.refresh();
+        assert_eq!(index_timestamps(&state), vec![201]);
+        assert_eq!(state.event_store.lock().unwrap().len(), 1);
+        let mt1 = state
+            .file_states
+            .lock()
+            .unwrap()
+            .get(&state.events_path)
+            .and_then(|c| c.mtime)
+            .unwrap();
+
+        let mut rx = state.broadcast_tx.subscribe();
+        std::fs::write(&state.events_path, v2.as_bytes()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&state.events_path)
+            .unwrap()
+            .set_modified(mt1 + std::time::Duration::from_secs(5))
+            .unwrap();
+
+        state.refresh();
+        assert_eq!(index_timestamps(&state), vec![202]);
+        let store = state.event_store.lock().unwrap();
+        assert_eq!(store.len(), 1);
+        assert!(store.search("oldalpha", &[], None, None, 10).is_empty());
+        assert_eq!(store.search("newbravo", &[], None, None, 10).len(), 1);
+        drop(store);
+
+        assert_eq!(drain_broadcast_ts(&mut rx), vec![202]);
+        let cursor = state
+            .file_states
+            .lock()
+            .unwrap()
+            .get(&state.events_path)
+            .cloned()
+            .unwrap();
+        assert_eq!(cursor.observed_len, v2.len() as u64);
+        assert_eq!(cursor.consumed_len, v2.len() as u64);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_rewrite_between_consumed_and_observed_len_rebuilds_cleanly() {
+        let (dir, state) = isolated_telemetry_state("trunc-between", 100);
+        let pad_line = |ts: u64, tag: &str, total_len: usize, newline: bool| -> String {
+            let suffix = if newline { "\"}\n" } else { "\"" };
+            let head = format!("{{\"kind\":\"fs\",\"ts\":{ts},\"path\":\"/{tag}-");
+            assert!(head.len() + suffix.len() <= total_len);
+            let pad = "a".repeat(total_len - head.len() - suffix.len());
+            format!("{head}{pad}{suffix}")
+        };
+
+        let prefix = pad_line(301, "old-800", 800, true);
+        let partial_head = "{\"kind\":\"fs\",\"ts\":302,\"path\":\"/partial-";
+        let partial = format!("{partial_head}{}", "b".repeat(200 - partial_head.len()));
+        assert_eq!(prefix.len(), 800);
+        assert_eq!(partial.len(), 200);
+
+        std::fs::write(
+            &state.events_path,
+            format!("{prefix}{partial}").as_bytes(),
+        )
+        .unwrap();
+        state.refresh();
+
+        let init_cursor = state
+            .file_states
+            .lock()
+            .unwrap()
+            .get(&state.events_path)
+            .cloned()
+            .unwrap();
+        assert_eq!(init_cursor.observed_len, 1000);
+        assert_eq!(init_cursor.consumed_len, 800);
+        assert_eq!(index_timestamps(&state), vec![301]);
+        assert_eq!(state.event_store.lock().unwrap().len(), 1);
+
+        // Non-synthetic in-memory marker disappears iff refresh() runs full rebuild.
+        state.index.lock().unwrap().ingest_value(json!({
+            "kind": "fs",
+            "ts": 399,
+            "path": "/in-memory-marker"
+        }));
+
+        let mut rx = state.broadcast_tx.subscribe();
+        let rewritten = pad_line(303, "rewritten-900", 900, true);
+        assert_eq!(rewritten.len(), 900);
+        std::fs::write(&state.events_path, rewritten.as_bytes()).unwrap();
+
+        state.refresh();
+        assert_eq!(index_timestamps(&state), vec![303]);
+
+        let store = state.event_store.lock().unwrap();
+        assert_eq!(store.len(), 1);
+        assert!(store.search("old-800", &[], None, None, 10).is_empty());
+        assert_eq!(store.search("rewritten-900", &[], None, None, 10).len(), 1);
+        drop(store);
+
+        assert_eq!(drain_broadcast_ts(&mut rx), vec![303]);
+        let cursor = state
+            .file_states
+            .lock()
+            .unwrap()
+            .get(&state.events_path)
+            .cloned()
+            .unwrap();
+        assert_eq!(cursor.observed_len, 900);
+        assert_eq!(cursor.consumed_len, 900);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_place_equal_size_partial_completion_appends_incrementally() {
+        let (dir, state) = isolated_telemetry_state("equal-partial-complete", 100);
+        let line1 = "{\"kind\":\"fs\",\"ts\":401,\"path\":\"/stable\"}\n";
+        let partial = "{\"kind\":\"fs\",\"ts\":402,\"path\":\"/pad-aaaa\"";
+        let complete = "{\"kind\":\"fs\",\"ts\":402,\"path\":\"/done\"}\n  ";
+        assert_eq!(partial.len(), complete.len());
+
+        std::fs::write(
+            &state.events_path,
+            format!("{line1}{partial}").as_bytes(),
+        )
+        .unwrap();
+        state.refresh();
+        let mt1 = state
+            .file_states
+            .lock()
+            .unwrap()
+            .get(&state.events_path)
+            .and_then(|c| c.mtime)
+            .unwrap();
+
+        // Keep an in-memory-only entry to prove we take the incremental path.
+        state.index.lock().unwrap().ingest_value(json!({
+            "kind": "fs",
+            "ts": 499,
+            "path": "/in-memory-marker"
+        }));
+
+        let mut rx = state.broadcast_tx.subscribe();
+        std::fs::write(
+            &state.events_path,
+            format!("{line1}{complete}").as_bytes(),
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&state.events_path)
+            .unwrap()
+            .set_modified(mt1 + std::time::Duration::from_secs(5))
+            .unwrap();
+
+        state.refresh();
+        let mut ts = index_timestamps(&state);
+        ts.sort_unstable();
+        assert_eq!(ts, vec![401, 402, 499]);
+        assert_eq!(state.event_store.lock().unwrap().len(), 2);
+        assert_eq!(drain_broadcast_ts(&mut rx), vec![402]);
+
+        let total = (line1.len() + complete.len()) as u64;
+        let final_cursor = state
+            .file_states
+            .lock()
+            .unwrap()
+            .get(&state.events_path)
+            .cloned()
+            .unwrap();
+        assert_eq!(final_cursor.observed_len, total);
+        assert_eq!(final_cursor.consumed_len, total);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
