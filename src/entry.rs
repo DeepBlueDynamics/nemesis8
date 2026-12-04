@@ -243,6 +243,18 @@ fn main() {
         }
     };
 
+    // Apply declarative per-container state & config directory isolation
+    // (`isolated_state_env` / `isolated_config_env`) BEFORE generating provider
+    // config or launching the CLI. Set-if-unset so both host-passed values
+    // (`docker.rs` / `[env]`) and image-only rebuilds (`n8 build --from-source`)
+    // resolve consistently.
+    if let Err(e) = prepare_isolated_provider_env(&def.provider) {
+        elog!(
+            "[nemesis8-entry] warning: could not prepare isolated dirs for {}: {e}",
+            def.provider.name
+        );
+    }
+
     // Generate provider config (generic)
     if let Err(e) = write_provider_config(&def, &config, danger) {
         eprintln!("warning: {} config generation failed: {e}", def.provider.name);
@@ -685,7 +697,7 @@ fn install_mcp_servers(config: &Config) -> anyhow::Result<()> {
         let src = source.join(tool);
         let dst = dest.join(tool);
         if src.is_file() {
-            std::fs::copy(&src, &dst)?;
+            copy_file_atomic_if_changed(&src, &dst)?;
         } else {
             elog!("[nemesis8-entry] warning: MCP tool not found: {tool}");
         }
@@ -788,6 +800,28 @@ fn write_codex_api_key(key: &str) {
     if let Err(e) = std::fs::write(&config_path, content) {
         elog!("[nemesis8-entry] warning: could not write Codex API key to config: {e}");
     }
+}
+
+fn copy_file_atomic_if_changed(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_bytes = std::fs::read(src)?;
+    if std::fs::read(dst).is_ok_and(|existing| existing == src_bytes) {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("mcp"),
+        std::process::id()
+    );
+    let tmp_path = dst.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, &src_bytes)?;
+    if let Err(e) = std::fs::rename(&tmp_path, dst) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
@@ -1837,7 +1871,292 @@ fn write_local_models(spec: &ProviderSpec, provider_dir: &Path) -> anyhow::Resul
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IsolatedEnvBinding {
+    env_name: String,
+    dir: PathBuf,
+    was_preset: bool,
+}
+
+/// Resolve container-local state and config directory env bindings declared by
+/// `spec.config_dir.{isolated_state_env, isolated_config_env}` without touching
+/// global process state (pure for unit testing).
+fn resolve_isolated_provider_env<F>(
+    spec: &ProviderSpec,
+    isolated_config_root: &Path,
+    isolated_state_home: &Path,
+    lookup: F,
+) -> Vec<IsolatedEnvBinding>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut bindings = Vec::new();
+    if let Some(state_env) = spec.config_dir.resolved_isolated_state_env() {
+        match lookup(state_env)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(existing) => bindings.push(IsolatedEnvBinding {
+                env_name: state_env.to_string(),
+                dir: PathBuf::from(existing),
+                was_preset: true,
+            }),
+            None => bindings.push(IsolatedEnvBinding {
+                env_name: state_env.to_string(),
+                dir: isolated_state_home.to_path_buf(),
+                was_preset: false,
+            }),
+        }
+    }
+    if let Some(cfg_env) = spec.config_dir.resolved_isolated_config_env() {
+        match lookup(cfg_env)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(existing) => bindings.push(IsolatedEnvBinding {
+                env_name: cfg_env.to_string(),
+                dir: PathBuf::from(existing),
+                was_preset: true,
+            }),
+            None => bindings.push(IsolatedEnvBinding {
+                env_name: cfg_env.to_string(),
+                dir: spec
+                    .config_dir
+                    .default_isolated_config_dir(isolated_config_root, &spec.name),
+                was_preset: false,
+            }),
+        }
+    }
+    bindings
+}
+
+/// Ensure container-local state & config directories exist and export their env
+/// vars (set-if-unset) before `write_provider_config` and `run_provider`.
+fn prepare_isolated_provider_env(spec: &ProviderSpec) -> anyhow::Result<()> {
+    let bindings = resolve_isolated_provider_env(
+        spec,
+        Path::new(nemesis8::provider_def::CONTAINER_ISOLATED_CONFIG_ROOT),
+        Path::new(nemesis8::provider_def::CONTAINER_ISOLATED_STATE_HOME),
+        |k| std::env::var(k).ok(),
+    );
+    for binding in bindings {
+        std::fs::create_dir_all(&binding.dir)?;
+        if !binding.was_preset {
+            unsafe {
+                std::env::set_var(&binding.env_name, &binding.dir);
+            }
+            elog!(
+                "[nemesis8-entry] isolated {}={} ({})",
+                binding.env_name,
+                binding.dir.display(),
+                spec.name
+            );
+        }
+    }
+    Ok(())
+}
+
+fn remove_dotted_json_key(doc: &mut serde_json::Value, dotted_key: &str) {
+    let parts: Vec<&str> = dotted_key
+        .trim()
+        .split('.')
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return;
+    }
+    let mut cur = doc;
+    for part in &parts[..parts.len() - 1] {
+        let Some(next) = cur.as_object_mut().and_then(|o| o.get_mut(*part)) else {
+            return;
+        };
+        cur = next;
+    }
+    if let Some(obj) = cur.as_object_mut() {
+        obj.remove(parts[parts.len() - 1]);
+    }
+}
+
+/// Strip n8-generated session keys from a JSON settings document seeded out of
+/// the shared `/opt/nemesis8/<path>` directory so user-authored settings
+/// (`theme`, `keybinds`, custom `provider.<id>`, etc.) carry into the isolated
+/// container config while stale `mcp`, `permission`, `model`, `local_models`,
+/// and `credentialed_models` never bleed across workspaces or containers.
+fn sanitize_seeded_settings_json(doc: &mut serde_json::Value, spec: &ProviderSpec) {
+    let Some(obj) = doc.as_object_mut() else {
+        *doc = serde_json::json!({});
+        return;
+    };
+
+    if !spec.config_dir.mcp_key.is_empty() {
+        obj.remove(&spec.config_dir.mcp_key);
+    }
+
+    if let Some(serde_json::Value::Object(ref danger_map)) = spec.danger.config_merge {
+        for k in danger_map.keys() {
+            obj.remove(k);
+        }
+    }
+
+    if let Some(serde_json::Value::Object(ref defaults_map)) = spec.config_defaults {
+        for (k, v) in defaults_map {
+            match v.as_object() {
+                Some(sub_defaults) if k == "provider" => {
+                    if let Some(providers_obj) = obj.get_mut(k).and_then(|p| p.as_object_mut()) {
+                        for sub_k in sub_defaults.keys() {
+                            providers_obj.remove(sub_k);
+                        }
+                    }
+                }
+                _ => {
+                    obj.remove(k);
+                }
+            }
+        }
+    }
+
+    for cred in &spec.credentialed_models {
+        if let Some(providers_obj) = obj.get_mut("provider").and_then(|p| p.as_object_mut()) {
+            providers_obj.remove(&cred.provider_id);
+        }
+    }
+
+    if obj
+        .get("provider")
+        .and_then(|p| p.as_object())
+        .is_some_and(|m| m.is_empty())
+    {
+        obj.remove("provider");
+    }
+
+    if let Some(ref model_key) = spec.model.config_key {
+        remove_dotted_json_key(doc, model_key);
+    }
+    if let Some(lm) = spec.local_models.as_ref().filter(|lm| lm.file.is_none()) {
+        remove_dotted_json_key(doc, &lm.models_key);
+    }
+}
+
+/// Seed an isolated container-local config directory (`isolated_dir`) from the
+/// shared persistent config directory (`shared_dir`) without modifying
+/// `shared_dir`. Copies user-authored files/subdirs, symlinks `node_modules`,
+/// preserves user-authored system prompt files (those without `n8-managed`),
+/// skips shared daemon lock/password `service.json`, and sanitizes n8-generated
+/// keys out of any legacy shared settings JSON.
+fn seed_isolated_provider_dir(
+    spec: &ProviderSpec,
+    shared_dir: &Path,
+    isolated_dir: &Path,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(isolated_dir)?;
+    if shared_dir == isolated_dir || !shared_dir.is_dir() {
+        return Ok(());
+    }
+
+    for entry in std::fs::read_dir(shared_dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name == "service.json"
+            || name.starts_with(".tmp")
+            || name.ends_with(".lock")
+            || name.ends_with(".bak")
+        {
+            continue;
+        }
+
+        let src_path = entry.path();
+        let dst_path = isolated_dir.join(&file_name);
+
+        if name == spec.config_dir.filename {
+            let seeded_doc = (!dst_path.exists()
+                && src_path.is_file()
+                && spec.config_dir.format == "json")
+                .then(|| std::fs::read_to_string(&src_path).ok())
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .filter(|doc| doc.is_object());
+            if let Some(mut doc) = seeded_doc {
+                sanitize_seeded_settings_json(&mut doc, spec);
+                std::fs::write(&dst_path, serde_json::to_string_pretty(&doc)?)?;
+            }
+            continue;
+        }
+
+        if spec.system_prompt.write_to_file.as_deref() == Some(name) {
+            let user_prompt = (!dst_path.exists() && src_path.is_file())
+                .then(|| std::fs::read_to_string(&src_path).ok())
+                .flatten()
+                .filter(|existing| !existing.contains("n8-managed"));
+            if let Some(existing) = user_prompt {
+                std::fs::write(&dst_path, existing)?;
+            }
+            continue;
+        }
+
+        if dst_path.exists() {
+            continue;
+        }
+
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if name == "node_modules" && ft.is_dir() {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&src_path, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                copy_dir_recursive(&src_path, &dst_path)?;
+            }
+            continue;
+        }
+
+        if ft.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if ft.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        } else if ft.is_symlink() {
+            #[cfg(unix)]
+            if let Ok(target) = std::fs::read_link(&src_path) {
+                let _ = std::os::unix::fs::symlink(target, &dst_path);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn write_provider_config(def: &ProviderDef, ws_config: &Config, danger: bool) -> anyhow::Result<()> {
+    let spec = &def.provider;
+    let shared_provider_dir = PathBuf::from(CODEX_HOME).join(&spec.config_dir.path);
+    let effective_provider_dir = spec
+        .config_dir
+        .resolved_isolated_config_env()
+        .and_then(|env_name| std::env::var(env_name).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| shared_provider_dir.clone());
+    write_provider_config_with_dirs(
+        def,
+        ws_config,
+        danger,
+        &shared_provider_dir,
+        &effective_provider_dir,
+    )
+}
+
+fn write_provider_config_with_dirs(
+    def: &ProviderDef,
+    ws_config: &Config,
+    danger: bool,
+    shared_provider_dir: &Path,
+    effective_provider_dir: &Path,
+) -> anyhow::Result<()> {
     let spec = &def.provider;
 
     // Providers with format = "none" manage their own config (or need none)
@@ -1845,8 +2164,12 @@ fn write_provider_config(def: &ProviderDef, ws_config: &Config, danger: bool) ->
         return Ok(());
     }
 
-    let provider_dir = PathBuf::from(CODEX_HOME).join(&spec.config_dir.path);
+    let is_isolated = effective_provider_dir != shared_provider_dir;
+    let provider_dir = effective_provider_dir.to_path_buf();
     std::fs::create_dir_all(&provider_dir)?;
+    if is_isolated {
+        seed_isolated_provider_dir(spec, shared_provider_dir, &provider_dir)?;
+    }
 
     for (relative, source) in &spec.hooks.bundled_config_dirs {
         let relative = Path::new(relative);
@@ -1863,6 +2186,9 @@ fn write_provider_config(def: &ProviderDef, ws_config: &Config, danger: bool) ->
     // kept merging the stale one. Data-driven, so it covers any provider that
     // moves its files without per-provider code.
     for legacy in &spec.config_dir.legacy_paths {
+        if is_isolated {
+            break;
+        }
         let p = PathBuf::from(CODEX_HOME).join(legacy);
         if p.is_file() {
             match std::fs::remove_file(&p) {
@@ -2153,6 +2479,9 @@ fn write_provider_config(def: &ProviderDef, ws_config: &Config, danger: bool) ->
         if !doc.is_object() {
             doc = serde_json::json!({});
         }
+        if is_isolated {
+            sanitize_seeded_settings_json(&mut doc, spec);
+        }
 
         let mut new_doc: serde_json::Value = serde_json::from_str(&content)?;
         let servers = new_doc
@@ -2351,7 +2680,7 @@ fn write_provider_config(def: &ProviderDef, ws_config: &Config, danger: bool) ->
     // blind). Done LAST so the mirror captures the fully-written settings_path
     // (after danger-merge, allowlist, hyperia inject). The write truncates, so a
     // stale prior copy can't strand servers.
-    if !spec.config_dir.mirror_paths.is_empty() && settings_path.is_file() {
+    if !is_isolated && !spec.config_dir.mirror_paths.is_empty() && settings_path.is_file() {
         let final_content = std::fs::read(&settings_path)?;
         for mirror in &spec.config_dir.mirror_paths {
             let dest = PathBuf::from(CODEX_HOME).join(mirror);
@@ -4388,5 +4717,372 @@ mod workspace_lume_export_tests {
             assert!(logged.contains("index --db"));
             assert!(!ws.join(".nemesis8/state/lume-index.lock").exists());
         }
+    }
+}
+
+#[cfg(test)]
+mod opencode_isolation_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ScopedEnv {
+        saved: Vec<(String, Option<String>)>,
+    }
+
+    impl ScopedEnv {
+        fn set(pairs: &[(&str, &str)]) -> Self {
+            let mut saved = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                saved.push(((*k).to_string(), std::env::var(k).ok()));
+                unsafe {
+                    std::env::set_var(k, v);
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            for (k, prev) in self.saved.drain(..) {
+                match prev {
+                    Some(v) => unsafe { std::env::set_var(&k, v) },
+                    None => unsafe { std::env::remove_var(&k) },
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_isolated_provider_env_binds_state_and_config_dirs_and_honors_overrides() {
+        let oc2: ProviderDef = toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+        let codex: ProviderDef = toml::from_str(include_str!("../providers/codex.toml")).unwrap();
+
+        let defaults = resolve_isolated_provider_env(
+            &oc2.provider,
+            Path::new("/var/lib/nemesis8/config"),
+            Path::new("/var/lib/nemesis8/state"),
+            |_| None,
+        );
+        assert_eq!(
+            defaults,
+            vec![
+                IsolatedEnvBinding {
+                    env_name: "XDG_STATE_HOME".into(),
+                    dir: PathBuf::from("/var/lib/nemesis8/state"),
+                    was_preset: false,
+                },
+                IsolatedEnvBinding {
+                    env_name: "OPENCODE_CONFIG_DIR".into(),
+                    dir: PathBuf::from("/var/lib/nemesis8/config/opencode"),
+                    was_preset: false,
+                },
+            ]
+        );
+
+        let overridden = resolve_isolated_provider_env(
+            &oc2.provider,
+            Path::new("/var/lib/nemesis8/config"),
+            Path::new("/var/lib/nemesis8/state"),
+            |k| match k {
+                "XDG_STATE_HOME" => Some("/custom/state".into()),
+                "OPENCODE_CONFIG_DIR" => Some("  /custom/oc-cfg  ".into()),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            overridden,
+            vec![
+                IsolatedEnvBinding {
+                    env_name: "XDG_STATE_HOME".into(),
+                    dir: PathBuf::from("/custom/state"),
+                    was_preset: true,
+                },
+                IsolatedEnvBinding {
+                    env_name: "OPENCODE_CONFIG_DIR".into(),
+                    dir: PathBuf::from("/custom/oc-cfg"),
+                    was_preset: true,
+                },
+            ]
+        );
+
+        assert!(resolve_isolated_provider_env(
+            &codex.provider,
+            Path::new("/var/lib/nemesis8/config"),
+            Path::new("/var/lib/nemesis8/state"),
+            |_| None,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn two_concurrent_opencode2_sessions_isolate_mcp_identity_danger_and_preserve_user_files() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let shared_dir = temp.path().join("shared-home/opencode");
+        let isolated_a = temp.path().join("container-a/config/opencode");
+        let isolated_b = temp.path().join("container-b/config/opencode");
+        std::fs::create_dir_all(shared_dir.join("commands")).unwrap();
+        std::fs::create_dir_all(shared_dir.join("node_modules/my-plugin")).unwrap();
+
+        // Populate shared /opt/nemesis8/opencode with user customizations PLUS
+        // toxic stale generated keys from a pre-isolation session.
+        let shared_cfg_raw = serde_json::to_string_pretty(&serde_json::json!({
+            "$schema": "https://opencode.ai/config.json",
+            "theme": "gruvbox",
+            "keybinds": { "leader": "ctrl+x" },
+            "permission": "allow",
+            "model": "ollama/stale-model",
+            "mcp": {
+                "stale-ghost": {
+                    "type": "remote",
+                    "url": "http://127.0.0.1:9999/mcp",
+                    "enabled": true
+                }
+            },
+            "provider": {
+                "anthropic": {
+                    "name": "Custom Anthropic",
+                    "options": { "baseURL": "https://proxy.example/v1" }
+                },
+                "ollama": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": "Ollama (local)",
+                    "options": { "baseURL": "http://127.0.0.1:11434/v1" },
+                    "models": { "fossil-model": { "name": "fossil" } }
+                },
+                "bedrock-runtime": {
+                    "name": "Stale Bedrock"
+                }
+            }
+        }))
+        .unwrap();
+        std::fs::write(shared_dir.join("opencode.json"), &shared_cfg_raw).unwrap();
+        std::fs::write(shared_dir.join("cli.json"), r#"{"tui":{"scroll_speed":3}}"#).unwrap();
+        std::fs::write(
+            shared_dir.join("opencode.jsonc"),
+            "// user comment\n{\"autoupdate\": false}\n",
+        )
+        .unwrap();
+        std::fs::write(shared_dir.join("commands/review.md"), "# Review\n").unwrap();
+        std::fs::write(
+            shared_dir.join("node_modules/my-plugin/index.js"),
+            "export default {};\n",
+        )
+        .unwrap();
+        std::fs::write(
+            shared_dir.join("service.json"),
+            r#"{"password":"shared-stale-daemon-pw"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            shared_dir.join("AGENTS.md"),
+            "<!-- n8-managed: old -->\nOLD MANAGED PROMPT\n",
+        )
+        .unwrap();
+
+        let mut def: ProviderDef =
+            toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+        def.provider
+            .env_overrides
+            .insert("OLLAMA_HOST".into(), "http://127.0.0.1:9".into());
+
+        // Session A: /workspace/nemesis8, danger=true, agent alpha, blender + custom URL 7001.
+        {
+            let _env_a = ScopedEnv::set(&[
+                ("NEMESIS8_AGENT_ID", "n8-agent-alpha"),
+                ("HYPERIA_AGENT_TOKEN", "hyp_agent_alpha"),
+                ("HYPERIA_PANE", "%11"),
+                ("NEMESIS8_AUTH_TOKEN", "gw_tok_alpha"),
+            ]);
+            let cfg_a = Config {
+                mcp_tools: vec![
+                    "hyperia".into(),
+                    "blender".into(),
+                    "http://127.0.0.1:7001/mcp".into(),
+                ],
+                disabled_builtins: vec!["shivvr".into()],
+                ..Default::default()
+            };
+            write_provider_config_with_dirs(&def, &cfg_a, true, &shared_dir, &isolated_a).unwrap();
+        }
+
+        // Session B starts AFTER Session A in /workspace/hn, danger=false, agent bravo, URL 7002.
+        {
+            let _env_b = ScopedEnv::set(&[
+                ("NEMESIS8_AGENT_ID", "n8-agent-bravo"),
+                ("HYPERIA_AGENT_TOKEN", "hyp_agent_bravo"),
+                ("HYPERIA_PANE", "%22"),
+                ("NEMESIS8_AUTH_TOKEN", "gw_tok_bravo"),
+            ]);
+            let cfg_b = Config {
+                mcp_tools: vec!["hyperia".into(), "http://127.0.0.1:7002/mcp".into()],
+                disabled_builtins: vec!["ask".into()],
+                ..Default::default()
+            };
+            write_provider_config_with_dirs(&def, &cfg_b, false, &shared_dir, &isolated_b).unwrap();
+        }
+
+        // 1. Shared /opt/nemesis8/opencode/opencode.json was NEVER modified.
+        assert_eq!(
+            std::fs::read_to_string(shared_dir.join("opencode.json")).unwrap(),
+            shared_cfg_raw
+        );
+
+        // 2. Re-read Container A AFTER Container B ran: zero cross-container clobbering.
+        let raw_a = std::fs::read_to_string(isolated_a.join("opencode.json")).unwrap();
+        let raw_b = std::fs::read_to_string(isolated_b.join("opencode.json")).unwrap();
+        assert!(
+            nemesis8::config::validate_provider_config("json", "opencode", "mcp", false, &raw_a)
+                .is_empty()
+        );
+        assert!(
+            nemesis8::config::validate_provider_config("json", "opencode", "mcp", false, &raw_b)
+                .is_empty()
+        );
+
+        let doc_a: serde_json::Value = serde_json::from_str(&raw_a).unwrap();
+        let doc_b: serde_json::Value = serde_json::from_str(&raw_b).unwrap();
+
+        // User-owned keys preserved in both; stale generated keys stripped in both.
+        for doc in [&doc_a, &doc_b] {
+            assert_eq!(doc["theme"], "gruvbox");
+            assert_eq!(doc["keybinds"]["leader"], "ctrl+x");
+            assert_eq!(doc["provider"]["anthropic"]["name"], "Custom Anthropic");
+            assert_eq!(doc["provider"]["ollama"]["name"], "Ollama (local)");
+            assert!(doc["provider"]["ollama"].get("models").is_none());
+            assert!(doc["provider"].get("bedrock-runtime").is_none());
+            assert!(doc.get("model").is_none());
+            assert!(doc["mcp"].get("stale-ghost").is_none());
+        }
+
+        // Danger permission isolated per container (`allow` on A, absent on B!).
+        assert_eq!(doc_a["permission"], "allow");
+        assert!(
+            doc_b.get("permission").is_none(),
+            "safe session B must not inherit stale permission=allow from shared config"
+        );
+
+        // Distinct MCP server sets per workspace.
+        assert!(doc_a["mcp"].get("blender").is_some());
+        assert!(doc_a["mcp"].get("shivvr").is_none());
+        assert!(doc_a["mcp"].get("ask").is_some());
+        assert!(raw_a.contains("http://127.0.0.1:7001/mcp"));
+        assert!(!raw_a.contains("http://127.0.0.1:7002/mcp"));
+
+        assert!(doc_b["mcp"].get("blender").is_none());
+        assert!(doc_b["mcp"].get("ask").is_none());
+        assert!(doc_b["mcp"].get("shivvr").is_some());
+        assert!(raw_b.contains("http://127.0.0.1:7002/mcp"));
+        assert!(!raw_b.contains("http://127.0.0.1:7001/mcp"));
+
+        // Distinct per-container Hyperia bearer tokens & NEMESIS8_AGENT_ID / pane / workspace.
+        assert_eq!(
+            doc_a["mcp"]["hyperia"]["headers"]["Authorization"],
+            "Bearer hyp_agent_alpha"
+        );
+        assert_eq!(
+            doc_b["mcp"]["hyperia"]["headers"]["Authorization"],
+            "Bearer hyp_agent_bravo"
+        );
+        assert_eq!(
+            doc_a["mcp"]["nemesis8"]["environment"]["NEMESIS8_AGENT_ID"],
+            "n8-agent-alpha"
+        );
+        assert_eq!(
+            doc_b["mcp"]["nemesis8"]["environment"]["NEMESIS8_AGENT_ID"],
+            "n8-agent-bravo"
+        );
+        assert_eq!(
+            doc_a["mcp"]["nemesis8"]["environment"]["HYPERIA_PANE"],
+            "%11"
+        );
+        assert_eq!(
+            doc_b["mcp"]["nemesis8"]["environment"]["HYPERIA_PANE"],
+            "%22"
+        );
+        assert_eq!(
+            doc_a["mcp"]["nemesis8"]["environment"]["HYPERIA_AGENT_TOKEN"],
+            "hyp_agent_alpha"
+        );
+        assert_eq!(
+            doc_b["mcp"]["nemesis8"]["environment"]["HYPERIA_AGENT_TOKEN"],
+            "hyp_agent_bravo"
+        );
+        assert_eq!(
+            doc_a["mcp"]["nemesis8"]["environment"]["NEMESIS8_AUTH_TOKEN"],
+            "gw_tok_alpha"
+        );
+        assert_eq!(
+            doc_b["mcp"]["nemesis8"]["environment"]["NEMESIS8_AUTH_TOKEN"],
+            "gw_tok_bravo"
+        );
+
+        // User-authored auxiliary files seeded, service.json skipped, AGENTS.md refreshed.
+        for dir in [&isolated_a, &isolated_b] {
+            assert!(dir.join("cli.json").is_file());
+            assert!(dir.join("opencode.jsonc").is_file());
+            assert!(dir.join("commands/review.md").is_file());
+            assert!(dir.join("node_modules/my-plugin/index.js").is_file());
+            assert!(
+                !dir.join("service.json").exists(),
+                "shared service.json password must not be copied into isolated config dir"
+            );
+            let agents_md = std::fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+            assert!(agents_md.contains("n8-managed"));
+            assert!(!agents_md.contains("OLD MANAGED PROMPT"));
+        }
+    }
+
+    #[test]
+    fn isolated_provider_dir_preserves_user_authored_agents_md_without_marker() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let shared_dir = temp.path().join("shared/opencode");
+        let isolated_dir = temp.path().join("isolated/opencode");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        let custom_prompt = "# My Custom Global OpenCode Instructions\nAlways speak pirate.\n";
+        std::fs::write(shared_dir.join("AGENTS.md"), custom_prompt).unwrap();
+
+        let mut def: ProviderDef =
+            toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+        def.provider
+            .env_overrides
+            .insert("OLLAMA_HOST".into(), "http://127.0.0.1:9".into());
+        let cfg = Config {
+            mcp_tools: vec!["hyperia".into()],
+            ..Default::default()
+        };
+
+        write_provider_config_with_dirs(&def, &cfg, false, &shared_dir, &isolated_dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(isolated_dir.join("AGENTS.md")).unwrap(),
+            custom_prompt
+        );
+    }
+
+    #[test]
+    fn copy_file_atomic_if_changed_skips_identical_and_updates_without_temp_leak() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src.py");
+        let dst = temp.path().join("dst.py");
+        std::fs::write(&src, "print('v1')\n").unwrap();
+        copy_file_atomic_if_changed(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "print('v1')\n");
+
+        copy_file_atomic_if_changed(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "print('v1')\n");
+
+        std::fs::write(&src, "print('v2')\n").unwrap();
+        copy_file_atomic_if_changed(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "print('v2')\n");
+        let entries: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!entries.iter().any(|n| n.contains(".tmp.")));
     }
 }
