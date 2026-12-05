@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "nemesis8"
-version = "0.29.10"
+version = "0.29.11"
 dependencies = [
  "anyhow",
  "axum",
