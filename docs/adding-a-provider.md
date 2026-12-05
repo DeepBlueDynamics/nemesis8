@@ -81,6 +81,15 @@ merge = false               # merge MCP table into an existing file instead of o
   (grok's `[cli]`/`[marketplace]`). Default `false` regenerates a clean config
   each session, which avoids the CLI persisting a value a future version can't
   parse (the codex `model_availability_nux` breakage).
+- **`isolated_config_env = "OPENCODE_CONFIG_DIR"`** → seed user-authored files
+  from `/opt/nemesis8/<path>` (read-only) into container-local
+  `/var/lib/nemesis8/config/<path>`, export that env var, and write all
+  per-session generated settings/MCP/prompts there so concurrent containers
+  never clobber each other's config or Hyperia tokens.
+- **`isolated_state_env = "XDG_STATE_HOME"`** → point the CLI's runtime daemon
+  lock/state dir at container-local `/var/lib/nemesis8/state` (matching its
+  isolated loopback/PID namespaces) while leaving `HOME=/opt/nemesis8` shared
+  for persistent auth and session databases.
 
 ### `[provider.prompt]` — how a one-shot prompt is passed
 

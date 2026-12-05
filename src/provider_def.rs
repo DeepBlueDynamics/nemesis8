@@ -207,6 +207,75 @@ pub struct ConfigDirSpec {
     /// per-session credentialed providers and model picks isolated off shared volumes.
     #[serde(default)]
     pub overlay_env: Option<String>,
+    /// Optional env var pointing the CLI at a container-local config directory
+    /// instead of the shared `/opt/nemesis8/<path>` volume (e.g. OpenCode's
+    /// `OPENCODE_CONFIG_DIR`). When set, `nemesis8-entry` creates a container-local
+    /// config directory (`/var/lib/nemesis8/config/<path>` unless the env var is
+    /// already set), seeds user-authored files and non-generated settings from
+    /// `/opt/nemesis8/<path>` read-only, exports this env var, and writes all
+    /// generated session config (`mcp`, `permission`, local models, managed
+    /// system prompt) into the isolated directory so concurrent containers never
+    /// clobber each other's MCP servers, agent identity/tokens, or prompts.
+    #[serde(default)]
+    pub isolated_config_env: Option<String>,
+    /// Optional env var pointing the CLI's runtime daemon/lock state at a
+    /// container-local state root instead of shared `/opt/nemesis8/.local/state`
+    /// (e.g. `XDG_STATE_HOME` -> `/var/lib/nemesis8/state` for OpenCode 2.x's
+    /// managed `opencode/service.json` and `tui/tabs.json`), while leaving
+    /// `HOME=/opt/nemesis8` (`~/.local/share/...`) shared for persistent auth and
+    /// session databases. Set by both `docker.rs` (`build_env`) and `entry.rs`
+    /// (set-if-unset) so host-only and image-only updates both isolate state.
+    #[serde(default)]
+    pub isolated_state_env: Option<String>,
+}
+
+/// Container-local root under which `isolated_config_env` directories live
+/// (`/var/lib/nemesis8/config/<path>`). Sits on the container overlay rootfs
+/// (persisting across `docker stop`/`start` and `n8 attach`, deleted on
+/// `docker rm`, and never shared across containers).
+pub const CONTAINER_ISOLATED_CONFIG_ROOT: &str = "/var/lib/nemesis8/config";
+
+/// Container-local state home injected via `isolated_state_env`
+/// (`/var/lib/nemesis8/state`, e.g. `XDG_STATE_HOME` so OpenCode's
+/// `opencode/service.json` matches this container's network & PID namespaces).
+pub const CONTAINER_ISOLATED_STATE_HOME: &str = "/var/lib/nemesis8/state";
+
+impl ConfigDirSpec {
+    /// Non-empty `isolated_config_env` name, if declared by the provider TOML.
+    pub fn resolved_isolated_config_env(&self) -> Option<&str> {
+        self.isolated_config_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Non-empty `isolated_state_env` name, if declared by the provider TOML.
+    pub fn resolved_isolated_state_env(&self) -> Option<&str> {
+        self.isolated_state_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Default container-local config directory under `isolated_config_root`
+    /// (uses relative `path` when safe, falling back to `fallback_name`).
+    pub fn default_isolated_config_dir(
+        &self,
+        isolated_config_root: &std::path::Path,
+        fallback_name: &str,
+    ) -> std::path::PathBuf {
+        let rel = std::path::Path::new(self.path.trim());
+        let safe_rel = !rel.as_os_str().is_empty()
+            && rel.is_relative()
+            && rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if safe_rel {
+            isolated_config_root.join(rel)
+        } else {
+            isolated_config_root.join(fallback_name)
+        }
+    }
 }
 
 fn default_mcp_allowlist_pointer() -> String {
@@ -2365,6 +2434,33 @@ mod credentialed_models_tests {
             Some("OPENCODE_CONFIG_CONTENT")
         );
         assert_eq!(oc1.config_dir.overlay_env, oc2.config_dir.overlay_env);
+        assert_eq!(
+            oc1.config_dir.resolved_isolated_config_env(),
+            Some("OPENCODE_CONFIG_DIR")
+        );
+        assert_eq!(
+            oc2.config_dir.resolved_isolated_config_env(),
+            Some("OPENCODE_CONFIG_DIR")
+        );
+        assert_eq!(
+            oc1.config_dir.resolved_isolated_state_env(),
+            Some("XDG_STATE_HOME")
+        );
+        assert_eq!(
+            oc2.config_dir.resolved_isolated_state_env(),
+            Some("XDG_STATE_HOME")
+        );
+        assert_eq!(
+            oc2.config_dir.default_isolated_config_dir(
+                std::path::Path::new(CONTAINER_ISOLATED_CONFIG_ROOT),
+                &oc2.name
+            ),
+            std::path::PathBuf::from("/var/lib/nemesis8/config/opencode")
+        );
+        // Shared persistent SQLite + auth home remains .local/share/opencode.
+        assert_eq!(oc1.hooks.session_dirs, vec![".local/share/opencode"]);
+        assert_eq!(oc2.hooks.session_dirs, vec![".local/share/opencode"]);
+        assert_eq!(oc2.hooks.session_db_file, "opencode.db");
         assert_eq!(oc1.credentialed_models.len(), 2);
         assert_eq!(oc1.credentialed_models, oc2.credentialed_models);
 

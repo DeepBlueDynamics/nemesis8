@@ -18,17 +18,20 @@ kind = "npm"
 package = "opencode-ai"
 
 [provider.config_dir]
-# opencode reads $XDG_CONFIG_HOME/opencode/opencode.json. n8 sets
-# XDG_CONFIG_HOME=/opt/nemesis8 (= CODEX_HOME), so the path is "opencode"
-# (NOT ".config/opencode" — XDG overrides the ~/.config default).
-# MCP lives under the top-level `mcp` key, in OpenCode's own schema
-# (type local/remote, command-array, environment) — emitted by mcp_http_style.
+# User-authored OpenCode customizations live under /opt/nemesis8/opencode
+# ($XDG_CONFIG_HOME/opencode). At container boot, nemesis8-entry seeds a
+# container-local OPENCODE_CONFIG_DIR (/var/lib/nemesis8/config/opencode) from
+# those user files and writes per-session MCP/model/prompt config only there,
+# while XDG_STATE_HOME=/var/lib/nemesis8/state isolates daemon/TUI runtime state
+# and HOME=/opt/nemesis8 keeps .local/share/opencode (auth.json + opencode.db) shared.
 path = "opencode"
 format = "json"
 filename = "opencode.json"
 mcp_key = "mcp"
 mcp_http_style = "opencode"
 overlay_env = "OPENCODE_CONFIG_CONTENT"
+isolated_config_env = "OPENCODE_CONFIG_DIR"
+isolated_state_env = "XDG_STATE_HOME"
 
 # Base config merged into opencode.json every session: a custom Ollama provider
 # pointing at the host daemon. entry.rs adds provider.ollama.models (the live

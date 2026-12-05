@@ -2374,7 +2374,40 @@ impl DockerOps {
         env.push("HOME=/opt/nemesis8".to_string());
         env.push("XDG_CONFIG_HOME=/opt/nemesis8".to_string());
 
+        if let Some(def) = registry.get(&config.provider.0) {
+            Self::apply_provider_state_isolation_env(&mut env, &def.provider);
+        }
+
         env
+    }
+
+    /// Inject `config_dir.isolated_state_env` (e.g. `XDG_STATE_HOME=/var/lib/nemesis8/state`)
+    /// unless the caller/workspace `[env]` already provided a non-empty value.
+    ///
+    /// Shipping note (`docs/RELEASING.md` Channel A host CLI vs Channel C image):
+    /// setting `isolated_state_env` here isolates OpenCode's managed `service.json`
+    /// per container even before `n8 build` refreshes the image (and exposes it to
+    /// `docker exec`), while `isolated_config_env` (`OPENCODE_CONFIG_DIR`) is set by
+    /// `nemesis8-entry` only after seeding `/var/lib/nemesis8/config/<path>` so a
+    /// host-only update never points an older image's CLI at an empty directory.
+    pub(crate) fn apply_provider_state_isolation_env(
+        env: &mut Vec<String>,
+        spec: &crate::provider_def::ProviderSpec,
+    ) {
+        let Some(state_env) = spec.config_dir.resolved_isolated_state_env() else {
+            return;
+        };
+        let already_set = env.iter().any(|entry| {
+            entry
+                .split_once('=')
+                .is_some_and(|(k, v)| k == state_env && !v.trim().is_empty())
+        });
+        if !already_set {
+            env.push(format!(
+                "{state_env}={}",
+                crate::provider_def::CONTAINER_ISOLATED_STATE_HOME
+            ));
+        }
     }
 
     /// Forward host reasoning-summary opt-out (`export_reasoning_summaries = false`)
@@ -4008,6 +4041,35 @@ mod run_extras_tests {
         let err = requested_name_outcome("sticky-42", false, || IdentityClaim::Failed("boom".into()))
             .unwrap_err();
         assert!(matches!(err, NameError::Claim(ref m) if m.contains("boom")));
+    }
+
+    #[test]
+    fn provider_state_isolation_env_sets_xdg_state_home_for_opencode_without_clobbering_caller() {
+        let oc2: crate::provider_def::ProviderDef =
+            toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+        let oc1: crate::provider_def::ProviderDef =
+            toml::from_str(include_str!("../providers/opencode.toml")).unwrap();
+        let codex: crate::provider_def::ProviderDef =
+            toml::from_str(include_str!("../providers/codex.toml")).unwrap();
+
+        let mut env = vec![
+            "HOME=/opt/nemesis8".to_string(),
+            "XDG_CONFIG_HOME=/opt/nemesis8".to_string(),
+        ];
+        DockerOps::apply_provider_state_isolation_env(&mut env, &oc2.provider);
+        assert!(env.contains(&"XDG_STATE_HOME=/var/lib/nemesis8/state".to_string()));
+        assert!(env.contains(&"HOME=/opt/nemesis8".to_string()));
+        assert!(env.contains(&"XDG_CONFIG_HOME=/opt/nemesis8".to_string()));
+
+        // Explicit caller/workspace override wins without adding a second entry.
+        let mut custom = vec!["XDG_STATE_HOME=/workspace/custom-state".to_string()];
+        DockerOps::apply_provider_state_isolation_env(&mut custom, &oc1.provider);
+        assert_eq!(custom, vec!["XDG_STATE_HOME=/workspace/custom-state"]);
+
+        // Providers without isolated_state_env remain untouched.
+        let mut codex_env = vec!["HOME=/opt/nemesis8".to_string()];
+        DockerOps::apply_provider_state_isolation_env(&mut codex_env, &codex.provider);
+        assert_eq!(codex_env, vec!["HOME=/opt/nemesis8"]);
     }
 
     /// Real Docker, the local `nemesis8:latest` image and the host's codex
