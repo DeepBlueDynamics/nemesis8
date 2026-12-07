@@ -39,8 +39,8 @@ default = false
 # container-local OPENCODE_CONFIG_DIR (/var/lib/nemesis8/config/opencode) from
 # those user files and writes per-session MCP/model/prompt config only there,
 # while XDG_STATE_HOME=/var/lib/nemesis8/state keeps the managed background
-# daemon's service.json container-local (matching its isolated loopback/PID ns)
-# and HOME=/opt/nemesis8 keeps .local/share/opencode (auth + opencode.db) shared.
+# daemon's service.json container-local (seeding & syncing opencode/model.json)
+# and HOME=/opt/nemesis8 keeps .local/share/opencode shared for auth + session DBs.
 path = "opencode"
 format = "json"
 filename = "opencode.json"
@@ -49,12 +49,17 @@ mcp_http_style = "opencode"
 overlay_env = "OPENCODE_CONFIG_CONTENT"
 isolated_config_env = "OPENCODE_CONFIG_DIR"
 isolated_state_env = "XDG_STATE_HOME"
+isolated_state_seed_files = ["opencode/model.json"]
 
 # Base config merged into opencode.json every session: a custom Ollama provider
 # pointing at the host daemon. entry.rs adds provider.ollama.models (the live
-# local model list) on top.
+# local model list) on top. Disable shadow git snapshots (avoids multi-minute
+# `git add` scans before/after every turn on multi-repo or Windows VirtioFS
+# mounts) and background self-updates inside containers.
 [provider.config_defaults]
 "$schema" = "https://opencode.ai/config.json"
+snapshot = false
+autoupdate = false
 
 [provider.config_defaults.provider.ollama]
 npm = "@ai-sdk/openai-compatible"
@@ -191,3 +196,4 @@ session_dirs = [".local/share/opencode"]
 session_db_file = "opencode.db"
 session_db_parent = "opencode"
 session_db_reader = "opencode"
+session_db_env = "OPENCODE_DB"
