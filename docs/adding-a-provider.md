@@ -90,6 +90,10 @@ merge = false               # merge MCP table into an existing file instead of o
   lock/state dir at container-local `/var/lib/nemesis8/state` (matching its
   isolated loopback/PID namespaces) while leaving `HOME=/opt/nemesis8` shared
   for persistent auth and session databases.
+- **`isolated_state_seed_files = ["opencode/model.json"]`** → seed specific
+  relative user-preference files from shared `/opt/nemesis8/.local/state` into
+  `isolated_state_env` at container boot and sync valid updates back on exit
+  (persisting recent/favorite model picks without sharing daemon lockfiles).
 
 ### `[provider.prompt]` — how a one-shot prompt is passed
 
@@ -176,6 +180,7 @@ resume_flag = "--resume"             # <bin> --resume <id>; omit → `<bin> resu
 session_dirs = [".codex/sessions"]   # relative to data home; one `*` allowed MID-pattern only
 auth_files_sync = ["auth.json"]      # files synced host↔volume so login persists
 extra_config_files = ["projects"]    # extra files/dirs to scaffold in the config dir
+session_db_env = "OPENCODE_DB"       # optional: isolate per-container SQLite DB under session_dirs[0]/containers/<agent>/
 ```
 
 > **`session_dirs` gotcha:** the `*` wildcard is only expanded *mid-pattern*

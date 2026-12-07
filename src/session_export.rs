@@ -821,24 +821,33 @@ pub fn backfill_workspace_sessions(
     for def in defs {
         let spec = &def.provider;
         let hooks = &spec.hooks;
-        if let Some(path) = crate::session::provider_session_db(
-            home, &hooks.session_dirs, &hooks.session_db_file, &hooks.session_db_parent,
-        ) {
-            if walked.insert(path.clone()) {
-                match sqlite_candidates(&path, &hooks.session_db_reader, &matches_workspace) {
-                    Ok(rows) => {
-                        for (id, version, updated_ms) in rows {
-                            let provider = if hooks.session_db_reader == "opencode" {
-                                if version.trim().starts_with("2.") { "opencode2" } else { "opencode" }
-                            } else {
-                                &spec.name
-                            };
-                            candidates.push(Candidate {
-                                provider, id, path: path.clone(), reader: Some(&hooks.session_db_reader), updated_ms,
-                            });
+        if !hooks.session_db_file.trim().is_empty() {
+            for path in crate::session::provider_session_dbs(
+                home,
+                &hooks.session_dirs,
+                &hooks.session_db_file,
+                &hooks.session_db_parent,
+            ) {
+                if walked.insert(path.clone()) {
+                    match sqlite_candidates(&path, &hooks.session_db_reader, &matches_workspace) {
+                        Ok(rows) => {
+                            for (id, version, updated_ms) in rows {
+                                let provider = if hooks.session_db_reader == "opencode" {
+                                    if version.trim().starts_with("2.") { "opencode2" } else { "opencode" }
+                                } else {
+                                    &spec.name
+                                };
+                                candidates.push(Candidate {
+                                    provider,
+                                    id,
+                                    path: path.clone(),
+                                    reader: Some(&hooks.session_db_reader),
+                                    updated_ms,
+                                });
+                            }
                         }
+                        Err(error) => tracing::debug!(%error, "could not scan SQLite session history"),
                     }
-                    Err(error) => tracing::debug!(%error, "could not scan SQLite session history"),
                 }
             }
             continue;
