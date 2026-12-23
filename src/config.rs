@@ -205,6 +205,97 @@ pub struct Config {
     /// `../charon/spec/07-consumer-nemesis8.md`. Absent/disabled = no change.
     #[serde(default)]
     pub charon: Option<CharonConfig>,
+
+    /// Automatic low-disk cleanup of stale `nemesis8` containers and dangling
+    /// images (`[cleanup]`). Sessions in `~/.nemesis8/home` are preserved and
+    /// remain resumable via `n8 resume`.
+    #[serde(default)]
+    pub cleanup: CleanupConfig,
+}
+
+/// `[cleanup]` block — controls automatic low-space cleanup and defaults for
+/// `n8 cleanup` and the TUI Storage & Cleanup panel.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct CleanupConfig {
+    /// Automatically clean stale `nemesis8` containers + dangling/unused images
+    /// and build cache when free space on the Docker/Podman or data-home drive
+    /// drops below `min_free_gb`. Default: true.
+    #[serde(default = "default_cleanup_auto")]
+    pub auto: bool,
+
+    /// Free disk space threshold in GiB below which automatic cleanup triggers.
+    /// Default: 50 GiB.
+    #[serde(default = "default_cleanup_min_free_gb")]
+    pub min_free_gb: u64,
+
+    /// Remove stopped `nemesis8` containers older than this many hours.
+    /// Default: 24 hours.
+    #[serde(default = "default_cleanup_stopped_max_age_hours")]
+    pub stopped_max_age_hours: u64,
+
+    /// Remove running `nemesis8` containers whose start time AND last log
+    /// output are older than this many hours when low-space cleanup (or
+    /// `n8 cleanup --include-idle`) runs. Default: 72 hours (3 days).
+    #[serde(default = "default_cleanup_idle_max_age_hours")]
+    pub idle_max_age_hours: u64,
+
+    /// Prune dangling untagged Docker/Podman images after removing stale
+    /// containers. Default: true.
+    #[serde(default = "default_cleanup_prune_images")]
+    pub prune_images: bool,
+
+    /// Also prune unused (non-dangling) images older than this many hours when
+    /// low-space auto-cleanup or `--include-idle` runs (`0` = dangling only).
+    /// Default: 72 hours (3 days).
+    #[serde(default = "default_cleanup_unused_image_max_age_hours")]
+    pub unused_image_max_age_hours: u64,
+
+    /// Prune unused container build cache older than `unused_image_max_age_hours`
+    /// (or all unused build cache if `0`) during cleanup. Default: true.
+    #[serde(default = "default_cleanup_prune_build_cache")]
+    pub prune_build_cache: bool,
+}
+
+fn default_cleanup_auto() -> bool {
+    true
+}
+
+fn default_cleanup_min_free_gb() -> u64 {
+    50
+}
+
+fn default_cleanup_stopped_max_age_hours() -> u64 {
+    24
+}
+
+fn default_cleanup_idle_max_age_hours() -> u64 {
+    72
+}
+
+fn default_cleanup_prune_images() -> bool {
+    true
+}
+
+fn default_cleanup_unused_image_max_age_hours() -> u64 {
+    72
+}
+
+fn default_cleanup_prune_build_cache() -> bool {
+    true
+}
+
+impl Default for CleanupConfig {
+    fn default() -> Self {
+        Self {
+            auto: default_cleanup_auto(),
+            min_free_gb: default_cleanup_min_free_gb(),
+            stopped_max_age_hours: default_cleanup_stopped_max_age_hours(),
+            idle_max_age_hours: default_cleanup_idle_max_age_hours(),
+            prune_images: default_cleanup_prune_images(),
+            unused_image_max_age_hours: default_cleanup_unused_image_max_age_hours(),
+            prune_build_cache: default_cleanup_prune_build_cache(),
+        }
+    }
 }
 
 /// `[charon]` block — the consumer-proxy sidecar. Spawned per session on a
@@ -524,6 +615,7 @@ impl Default for Config {
             integrations: Integrations::default(),
             control_plane: None,
             charon: None,
+            cleanup: CleanupConfig::default(),
             glint: false,
             lume: true,
         }
@@ -1254,6 +1346,93 @@ hyperia = true
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("creating {}", parent.display()))?;
+            }
+        }
+        std::fs::write(global_path, doc.to_string())
+
+            .with_context(|| format!("writing {}", global_path.display()))?;
+        Ok(())
+    }
+    /// Load `[cleanup]` settings from `~/.nemesis8/config.toml` (falling back
+    /// to `~/.nemesis8.toml` and defaults), optionally overlaid with a
+    /// workspace's `.nemesis8.toml`.
+    pub fn load_cleanup_config(workspace: Option<&Path>) -> CleanupConfig {
+        let global = crate::paths::global_config_path();
+        let legacy = crate::paths::legacy_global_config_path();
+        let primary = if global.is_file() { global } else { legacy };
+        let local = workspace.map(|w| w.join(".nemesis8.toml"));
+        Self::load_cleanup_config_from(&primary, local.as_deref())
+    }
+
+    /// Testable core of [`Self::load_cleanup_config`].
+    pub fn load_cleanup_config_from(
+        global_path: &Path,
+        local_path: Option<&Path>,
+    ) -> CleanupConfig {
+        use toml::value::{Table, Value};
+
+        fn read_cleanup_table(p: &Path) -> Option<Table> {
+            let text = std::fs::read_to_string(p).ok()?;
+            let val: Value = toml::from_str(&text).ok()?;
+            val.get("cleanup")?.as_table().cloned()
+        }
+
+        let mut merged = read_cleanup_table(global_path).unwrap_or_default();
+        if let Some(lt) = local_path.and_then(read_cleanup_table) {
+            for (k, v) in lt {
+                merged.insert(k, v);
+            }
+        }
+        Value::Table(merged).try_into().unwrap_or_default()
+    }
+
+    /// Persist `[cleanup]` settings into `~/.nemesis8/config.toml` (copying
+    /// `~/.nemesis8.toml` forward first if the new file doesn't exist yet).
+    pub fn save_cleanup_config(cfg: &CleanupConfig) -> Result<()> {
+        let global = crate::paths::global_config_path();
+        let legacy = crate::paths::legacy_global_config_path();
+        if !global.is_file() && legacy.is_file() {
+            if let Some(parent) = global.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&legacy, &global);
+        }
+        Self::save_cleanup_config_to(&global, cfg)
+    }
+
+    /// Persist [`CleanupConfig`] into `global_path`'s `[cleanup]` table via
+    /// `toml_edit`, preserving comments, `[env]`, `[[mounts]]`, `[[remotes]]`,
+    /// build prefs, and unrelated keys.
+    pub fn save_cleanup_config_to(global_path: &Path, cfg: &CleanupConfig) -> Result<()> {
+        let mut doc = if global_path.is_file() {
+            let content = std::fs::read_to_string(global_path)
+                .with_context(|| format!("reading {}", global_path.display()))?;
+            content
+                .parse::<toml_edit::DocumentMut>()
+                .with_context(|| format!("parsing {}", global_path.display()))?
+        } else {
+            toml_edit::DocumentMut::new()
+        };
+
+        if !doc.as_table().get("cleanup").is_some_and(|item| item.is_table()) {
+            let mut tbl = toml_edit::Table::new();
+            tbl.set_implicit(false);
+            doc["cleanup"] = toml_edit::Item::Table(tbl);
+        }
+        let tbl = doc["cleanup"].as_table_mut().expect("cleanup table");
+        tbl["auto"] = toml_edit::value(cfg.auto);
+        tbl["min_free_gb"] = toml_edit::value(cfg.min_free_gb as i64);
+        tbl["stopped_max_age_hours"] = toml_edit::value(cfg.stopped_max_age_hours as i64);
+        tbl["idle_max_age_hours"] = toml_edit::value(cfg.idle_max_age_hours as i64);
+        tbl["prune_images"] = toml_edit::value(cfg.prune_images);
+        tbl["unused_image_max_age_hours"] =
+            toml_edit::value(cfg.unused_image_max_age_hours as i64);
+        tbl["prune_build_cache"] = toml_edit::value(cfg.prune_build_cache);
+
+        if let Some(parent) = global_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", global_path.display()))?;
             }
         }
         std::fs::write(global_path, doc.to_string())
@@ -3434,5 +3613,57 @@ url = "http://lab.local:9801"
         }
         let cfg: Config = toml::Value::Table(merged).try_into().unwrap();
         assert_eq!(cfg.export_reasoning_summaries, Some(true));
+    }
+}
+
+#[cfg(test)]
+mod cleanup_config_tests {
+    use super::*;
+
+    #[test]
+    fn save_cleanup_config_preserves_comments_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("config.toml");
+        let seed = r#"# Global nemesis8 config — keep me!
+provider = "claude"
+
+[env]
+HYPERIA_URL = "http://host.docker.internal:9800"
+"#;
+        std::fs::write(&global, seed).unwrap();
+
+        let saved = CleanupConfig {
+            auto: false,
+            min_free_gb: 80,
+            stopped_max_age_hours: 12,
+            idle_max_age_hours: 48,
+            prune_images: true,
+            unused_image_max_age_hours: 96,
+            prune_build_cache: false,
+        };
+        Config::save_cleanup_config_to(&global, &saved).unwrap();
+
+        let text = std::fs::read_to_string(&global).unwrap();
+        assert!(text.contains("# Global nemesis8 config — keep me!"), "{text}");
+        assert!(text.contains("HYPERIA_URL = \"http://host.docker.internal:9800\""), "{text}");
+        assert!(text.contains("[cleanup]"), "{text}");
+
+        let reloaded = Config::load_cleanup_config_from(&global, None);
+        assert_eq!(reloaded, saved);
+    }
+
+    #[test]
+    fn load_cleanup_config_overlays_workspace_over_global() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.toml");
+        let local = dir.path().join("local.toml");
+        std::fs::write(&global, "[cleanup]\nmin_free_gb = 60\nauto = false\n").unwrap();
+        std::fs::write(&local, "[cleanup]\nmin_free_gb = 100\n").unwrap();
+
+        let loaded = Config::load_cleanup_config_from(&global, Some(&local));
+        assert!(!loaded.auto);
+        assert_eq!(loaded.min_free_gb, 100);
+        assert_eq!(loaded.unused_image_max_age_hours, 72);
+        assert!(loaded.prune_build_cache);
     }
 }
