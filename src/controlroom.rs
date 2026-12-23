@@ -66,6 +66,9 @@ pub enum Outcome {
     /// Run a Troubleshooting fix script (antigravity_wipe.sh) with the given
     /// subcommand (the menu sends "image"). The control room exits so the script's
     /// own y/N confirmation (default no) can prompt on the free terminal; main.rs
+    /// Run storage cleanup (stale containers + dangling/unused images + build
+    /// cache) in-process on the free terminal, then return to the home screen.
+    Cleanup(crate::cleanup::CleanupOptions),
     /// runs it then re-launches the home screen (a detour, like Build).
     Troubleshoot(String),
     /// Attach to an agent running on another machine's gateway: its TTY
@@ -157,6 +160,7 @@ const MENUS: &[(&str, &[&str])] = &[
             "Build image",
             "Start gateway", // label flips to "Stop gateway" at draw time when up
             "Init config",
+            "Storage & cleanup",
         ],
     ),
     // Troubleshooting: "Doctor" validates the effective config; "wipe image" runs
@@ -191,6 +195,7 @@ const KEYS: &[(&str, &str, Bar)] = &[
     ("n", "new", Bar::Bot),
     ("t", "tools", Bar::Bot),
     ("b", "build", Bar::Bot),
+    ("s", "storage", Bar::Bot),
     ("⏎", "open", Bar::Bot),
     ("a", "attach/resume", Bar::Bot),
     (".", "resume here", Bar::Bot),
@@ -500,8 +505,11 @@ pub struct Ctx {
     pub remotes: Vec<RemoteHost>,
     /// Snapshots of each remote, pushed by main.rs's pollers (~4 s).
     pub remote_updates: Option<std::sync::mpsc::Receiver<RemoteSnapshot>>,
+    /// Live container-runtime disk usage & free-space telemetry (~15s).
+    pub disk_updates: Option<std::sync::mpsc::Receiver<crate::cleanup::DiskTelemetry>>,
+    /// Active `[cleanup]` configuration (threshold, ages, auto-purge toggle).
+    pub cleanup_config: crate::config::CleanupConfig,
 }
-
 impl Default for Ctx {
     fn default() -> Self {
         Ctx {
@@ -515,13 +523,15 @@ impl Default for Ctx {
             gateway_port: crate::gateway::DEFAULT_PORT,
             remotes: Vec::new(),
             remote_updates: None,
+            disk_updates: None,
+            cleanup_config: crate::config::CleanupConfig::default(),
         }
     }
 }
 
 struct State {
-    tab: usize,                 // 0 = Running, 1 = Sessions
     sel: [usize; 2],            // selected row per tab
+    tab: usize,                 // 0 = Running, 1 = Sessions
     tstate: [TableState; 2],    // persistent so ratatui keeps scroll offset
     query: String,
     filtering: bool,
@@ -560,10 +570,14 @@ struct State {
     // layout each frame, read by on_mouse to translate a click. Empty on other
     // tabs.
     sess_click_map: Vec<Option<usize>>,
+    storage: Option<StorageModal>, // Storage & auto-purge settings modal (s / Config ▸ Storage & cleanup)
+    disk_telemetry: Option<crate::cleanup::DiskTelemetry>, // latest live drive + runtime df snapshot
+    cleanup_config: crate::config::CleanupConfig,          // active threshold + auto-purge settings
+    last_disk_badge: std::cell::Cell<Rect>,                // click hit-box for bottom disk badge
 }
+    /// Open the New modal. The machine to launch on is the Host pulldown inside
 
 impl State {
-    /// Open the New modal. The machine to launch on is the Host pulldown inside
     /// it (local by default), so there is one "New session" entry however many
     /// remotes are configured.
     fn open_modal(&mut self) {
@@ -739,6 +753,10 @@ pub fn run(
         remote_status: ctx.remotes.iter().map(|r| (r.name.clone(), "…".to_string())).collect(),
         agent_hosts: HashMap::new(),
         sess_click_map: Vec::new(),
+        storage: None,
+        disk_telemetry: None,
+        cleanup_config: ctx.cleanup_config.clone(),
+        last_disk_badge: std::cell::Cell::new(Rect::default()),
     };
     let mut running = running;
     let mut sessions = sessions;
@@ -782,6 +800,12 @@ pub fn run(
                 while let Ok(snap) = rx.try_recv() {
                     apply_remote_snapshot(&mut st, &mut running, &mut sessions, snap);
                 }
+            // Live disk usage & runtime df telemetry (main.rs polls ~15s).
+            if let Some(rx) = ctx.disk_updates.as_ref() {
+                while let Ok(snap) = rx.try_recv() {
+                    st.disk_telemetry = Some(snap);
+                }
+            }
             }
             // Model catalog arriving from the background fetch.
             if let Some(rx) = ctx.models.as_ref() {
@@ -924,6 +948,9 @@ pub fn run(
                 }
                 if st.build.is_some() {
                     draw_build(f, area, &st);
+                if st.storage.is_some() {
+                    draw_storage(f, area, &st);
+                }
                 }
                 if st.tools.is_some() {
                     draw_tools(f, area, &st);
@@ -1135,9 +1162,114 @@ fn draw_bar(f: &mut ratatui::Frame, r: Rect, st: &State, danger: bool) {
     }
 }
 
-/// The bottom-most status row: the local gateway badge ("gw ●/○ …") plus one
-/// badge per configured remote gateway. Pulled off the top menu bar (draw_bar)
-/// so the chrome up top stays just navigation.
+/// Format the compact live disk telemetry badge shown on the right side of the
+/// bottom status bar, styled by severity (`Ok` / `Warning` / `Critical`) against
+/// the user's configured `min_free_gb` threshold.
+fn disk_badge_spans(
+    tele: Option<&crate::cleanup::DiskTelemetry>,
+    cfg: &crate::config::CleanupConfig,
+) -> (Vec<Span<'static>>, usize) {
+    use crate::cleanup::{DiskSeverity, format_bytes};
+
+    let Some(tele) = tele else {
+        let s = " disk ◌ probing… ".to_string();
+        let len = s.chars().count();
+        return (
+            vec![Span::styled(s, Style::default().fg(Color::DarkGray))],
+            len,
+        );
+    };
+    let Some(ref low) = tele.lowest else {
+        let s = format!(" {} disk n/a ", tele.backend_label);
+        let len = s.chars().count();
+        return (
+            vec![Span::styled(s, Style::default().fg(Color::DarkGray))],
+            len,
+        );
+    };
+
+    let sev = tele.severity(cfg.min_free_gb);
+    let drive = low.short_drive();
+    let short_drive: String = if drive.chars().count() > 16 {
+        let tail: String = drive.chars().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect();
+        format!("…{tail}")
+    } else {
+        drive.to_string()
+    };
+    let reclaim_part = tele
+        .runtime_df
+        .as_ref()
+        .filter(|df| df.total_reclaimable_bytes > 0)
+        .map(|df| format!(" · {} df", format_bytes(df.total_reclaimable_bytes)))
+        .unwrap_or_default();
+
+    let (spans, text_len) = match sev {
+        DiskSeverity::Critical => {
+            let txt = format!(
+                " ✖ {} {} {:.1}G free (<{}G!){} ",
+                tele.backend_label,
+                short_drive,
+                low.free_gb(),
+                cfg.min_free_gb,
+                reclaim_part,
+            );
+            let len = txt.chars().count();
+            (
+                vec![Span::styled(
+                    txt,
+                    Style::default()
+                        .bg(Color::Red)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )],
+                len,
+            )
+        }
+        DiskSeverity::Warning => {
+            let txt = format!(
+                " ▲ {} {} {:.1}G free (min {}G){} ",
+                tele.backend_label,
+                short_drive,
+                low.free_gb(),
+                cfg.min_free_gb,
+                reclaim_part,
+            );
+            let len = txt.chars().count();
+            (
+                vec![Span::styled(
+                    txt,
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )],
+                len,
+            )
+        }
+        DiskSeverity::Ok => {
+            let glyph = " ● ".to_string();
+            let rest = format!(
+                "{} {} {:.1}G free{} ",
+                tele.backend_label,
+                short_drive,
+                low.free_gb(),
+                reclaim_part,
+            );
+            let len = glyph.chars().count() + rest.chars().count();
+            (
+                vec![
+                    Span::styled(glyph, Style::default().fg(Color::Green)),
+                    Span::styled(rest, Style::default().fg(Color::Gray)),
+                ],
+                len,
+            )
+        }
+    };
+    (spans, text_len)
+}
+
+/// The bottom-most status row: the local gateway badge ("gw ●/○ …") + per-remote
+/// gateway badges on the left, and live container-runtime disk telemetry on the
+/// right (clicking the disk badge opens the Storage & Cleanup modal).
 fn draw_gateways(f: &mut ratatui::Frame, r: Rect, st: &State) {
     let up = st.gateway_status.starts_with("running") || st.gateway_status.starts_with("starting");
     let (glyph, gstyle) = if up {
@@ -1170,8 +1302,22 @@ fn draw_gateways(f: &mut ratatui::Frame, r: Rect, st: &State) {
         Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Indexed(236))),
         r,
     );
-}
 
+    // Right-aligned live disk telemetry badge (click to open Storage & cleanup).
+    let (disk_spans, disk_w) = disk_badge_spans(st.disk_telemetry.as_ref(), &st.cleanup_config);
+    let badge_w = (disk_w as u16).min(r.width);
+    if badge_w > 0 && r.width >= badge_w {
+        let bx = r.x + r.width.saturating_sub(badge_w);
+        let badge_r = Rect::new(bx, r.y, badge_w, 1);
+        st.last_disk_badge.set(badge_r);
+        f.render_widget(
+            Paragraph::new(Line::from(disk_spans)).style(Style::default().bg(Color::Indexed(236))),
+            badge_r,
+        );
+    } else {
+        st.last_disk_badge.set(Rect::default());
+    }
+}
 fn draw_tabs(f: &mut ratatui::Frame, r: Rect, st: &State, n_run: usize, n_sess: usize) {
     let titles = vec![
         Line::from(format!(" Containers ({n_run}) ")),
@@ -2891,6 +3037,614 @@ fn draw_build(f: &mut ratatui::Frame, area: Rect, st: &State) {
     f.render_widget(Paragraph::new(status), rows[2]);
 }
 
+
+// ── storage & auto-purge modal ───────────────────────────────────────────────
+
+/// In-TUI Storage & Auto-Purge modal (`s` / Config ▸ Storage & cleanup / click
+/// bottom disk badge). Shows live host-drive free space and container runtime
+/// `df` reclaimable breakdown, lets the user configure `[cleanup]` thresholds
+/// and persist them to `~/.nemesis8/config.toml`, and can trigger a cleanup pass
+/// on demand (preserving `~/.nemesis8/home` so sessions remain resumable).
+struct StorageModal {
+    cfg: crate::config::CleanupConfig,
+    saved: crate::config::CleanupConfig,
+    /// Interactive row cursor:
+    /// 0 = auto toggle
+    /// 1 = min_free_gb threshold
+    /// 2 = stopped_max_age_hours
+    /// 3 = idle_max_age_hours
+    /// 4 = prune_images toggle
+    /// 5 = unused_image_max_age_hours
+    /// 6 = prune_build_cache toggle
+    /// 7 = [ Save settings ]
+    /// 8 = [ Run cleanup now ]
+    sel: usize,
+    scroll: std::cell::Cell<usize>,
+    status: Option<String>,
+    /// Test seam: None → `Config::save_cleanup_config`; Some(p) →
+    /// `Config::save_cleanup_config_to(p)`. Never set outside tests.
+    save_path_override: Option<std::path::PathBuf>,
+    last_modal: std::cell::Cell<Rect>,
+    last_list: std::cell::Cell<Rect>,
+    last_page_step: std::cell::Cell<usize>,
+}
+
+const STORAGE_ROW_SAVE: usize = 7;
+const STORAGE_ROW_RUN: usize = 8;
+
+impl StorageModal {
+    fn new(initial: &crate::config::CleanupConfig) -> Self {
+        Self {
+            cfg: initial.clone(),
+            saved: initial.clone(),
+            sel: 0,
+            scroll: std::cell::Cell::new(0),
+            status: None,
+            save_path_override: None,
+            last_modal: std::cell::Cell::new(Rect::default()),
+            last_list: std::cell::Cell::new(Rect::default()),
+            last_page_step: std::cell::Cell::new(8),
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.cfg != self.saved
+    }
+
+    fn adjust(&mut self, row: usize, delta: i64, big: bool) {
+        let step_gb: i64 = if big { 25 } else { 5 };
+        let step_h: i64 = if big { 24 } else { 6 };
+        let step_long_h: i64 = if big { 24 } else { 12 };
+        match row {
+            0 => self.cfg.auto = !self.cfg.auto,
+            1 => {
+                let next = (self.cfg.min_free_gb as i64 + delta * step_gb).clamp(0, 2000) as u64;
+                self.cfg.min_free_gb = next;
+            }
+            2 => {
+                let next = (self.cfg.stopped_max_age_hours as i64 + delta * step_h).clamp(1, 720) as u64;
+                self.cfg.stopped_max_age_hours = next;
+            }
+            3 => {
+                let next = (self.cfg.idle_max_age_hours as i64 + delta * step_long_h).clamp(1, 720) as u64;
+                self.cfg.idle_max_age_hours = next;
+            }
+            4 => self.cfg.prune_images = !self.cfg.prune_images,
+            5 => {
+                let next = (self.cfg.unused_image_max_age_hours as i64 + delta * step_long_h).clamp(0, 720) as u64;
+                self.cfg.unused_image_max_age_hours = next;
+            }
+            6 => self.cfg.prune_build_cache = !self.cfg.prune_build_cache,
+            _ => {}
+        }
+    }
+
+    fn cleanup_options_now(&self) -> crate::cleanup::CleanupOptions {
+        let mut opts = crate::cleanup::CleanupOptions::from_config(&self.cfg);
+        opts.include_idle = true;
+        opts
+    }
+
+    /// Build the rendered document lines plus interactive row maps (matching
+    /// `BuildModal::doc` so scroll clamping and mouse clicks stay in exact sync).
+    fn doc(
+        &self,
+        tele: Option<&crate::cleanup::DiskTelemetry>,
+    ) -> (Vec<Line<'static>>, Vec<Option<usize>>, Vec<usize>) {
+        use crate::cleanup::{DiskSeverity, format_bytes};
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut line_to_sel: Vec<Option<usize>> = Vec::new();
+        let mut sel_to_line: Vec<usize> = Vec::with_capacity(STORAGE_ROW_RUN + 1);
+
+        let muted = Style::default().fg(Color::Indexed(244));
+        let heading = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+
+        // Live disk telemetry header + monitored drives.
+        let backend = tele
+            .map(|t| t.backend_label.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Container runtime");
+        lines.push(Line::from(Span::styled(
+            format!("  Live storage ({backend}):"),
+            heading,
+        )));
+        line_to_sel.push(None);
+
+        match tele {
+            None => {
+                lines.push(Line::from(Span::styled("    probing host drives & runtime df…", muted)));
+                line_to_sel.push(None);
+            }
+            Some(t) => {
+                if t.probes.is_empty() {
+                    lines.push(Line::from(Span::styled("    no monitored drives reported", muted)));
+                    line_to_sel.push(None);
+                } else {
+                    for p in &t.probes {
+                        let sev = crate::cleanup::classify_disk_severity(
+                            p.free_bytes,
+                            self.cfg.min_free_gb,
+                        );
+                        let (badge, bstyle) = match sev {
+                            DiskSeverity::Critical => (
+                                format!(" [CRITICAL < {} GiB]", self.cfg.min_free_gb),
+                                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                            ),
+                            DiskSeverity::Warning => (
+                                format!(" [LOW, min {} GiB]", self.cfg.min_free_gb),
+                                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                            ),
+                            DiskSeverity::Ok => (
+                                " [OK]".to_string(),
+                                Style::default().fg(Color::Green),
+                            ),
+                        };
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("    {:<24} ", p.label), Style::default().fg(Color::White)),
+                            Span::styled(
+                                format!("{:.1} / {:.1} GiB free ({}% used)", p.free_gb(), p.total_gb(), p.used_pct()),
+                                Style::default().fg(Color::Gray),
+                            ),
+                            Span::styled(badge, bstyle),
+                        ]));
+                        line_to_sel.push(None);
+                    }
+                }
+                if let Some(ref df) = t.runtime_df {
+                    lines.push(Line::from(vec![
+                        Span::styled("    Runtime df: ", muted),
+                        Span::styled(
+                            format!(
+                                "images {} ({} unused: {}), build cache {} ({} reclaimable), containers {}",
+                                format_bytes(df.images_total_bytes),
+                                df.unused_images_count,
+                                format_bytes(df.images_reclaimable_bytes),
+                                format_bytes(df.build_cache_total_bytes),
+                                format_bytes(df.build_cache_reclaimable_bytes),
+                                format_bytes(df.containers_total_bytes),
+                            ),
+                            Style::default().fg(Color::Gray),
+                        ),
+                    ]));
+                    line_to_sel.push(None);
+                }
+            }
+        }
+
+        lines.push(Line::from(""));
+        line_to_sel.push(None);
+        lines.push(Line::from(Span::styled(
+            "  Auto-purge & cleanup settings (~/.nemesis8/config.toml [cleanup]):",
+            heading,
+        )));
+        line_to_sel.push(None);
+
+        let row_style = |idx: usize, active: bool| {
+            if self.sel == idx {
+                Style::default().bg(Color::Indexed(238)).fg(Color::White)
+            } else if active {
+                Style::default().fg(Color::White)
+            } else {
+                Style::default().fg(Color::Gray)
+            }
+        };
+
+        // Row 0: auto toggle
+        let box0 = if self.cfg.auto { "[x]" } else { "[ ]" };
+        sel_to_line.push(lines.len());
+        line_to_sel.push(Some(0));
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {box0}  "), row_style(0, self.cfg.auto)),
+            Span::styled("Auto-purge when free space drops below threshold", row_style(0, self.cfg.auto)),
+        ]));
+
+        // Row 1: min_free_gb
+        let thresh_val = if self.cfg.min_free_gb == 0 {
+            "disabled (0 GiB)".to_string()
+        } else {
+            format!("{} GiB", self.cfg.min_free_gb)
+        };
+        sel_to_line.push(lines.len());
+        line_to_sel.push(Some(1));
+        lines.push(Line::from(vec![
+            Span::styled("       Min free-space threshold:   ", row_style(1, true)),
+            Span::styled(
+                format!("< {thresh_val} >"),
+                if self.sel == 1 {
+                    Style::default().bg(Color::Indexed(238)).fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Yellow)
+                },
+            ),
+        ]));
+
+        // Row 2: stopped_max_age_hours
+        sel_to_line.push(lines.len());
+        line_to_sel.push(Some(2));
+        lines.push(Line::from(vec![
+            Span::styled("       Stopped container max age:  ", row_style(2, true)),
+            Span::styled(
+                format!("< {} h >", self.cfg.stopped_max_age_hours),
+                if self.sel == 2 {
+                    Style::default().bg(Color::Indexed(238)).fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Cyan)
+                },
+            ),
+        ]));
+
+        // Row 3: idle_max_age_hours
+        sel_to_line.push(lines.len());
+        line_to_sel.push(Some(3));
+        lines.push(Line::from(vec![
+            Span::styled("       Idle running max age:       ", row_style(3, true)),
+            Span::styled(
+                format!("< {} h >", self.cfg.idle_max_age_hours),
+                if self.sel == 3 {
+                    Style::default().bg(Color::Indexed(238)).fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Cyan)
+                },
+            ),
+        ]));
+
+        // Row 4: prune_images toggle
+        let box4 = if self.cfg.prune_images { "[x]" } else { "[ ]" };
+        sel_to_line.push(lines.len());
+        line_to_sel.push(Some(4));
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {box4}  "), row_style(4, self.cfg.prune_images)),
+            Span::styled("Prune dangling & old unused images", row_style(4, self.cfg.prune_images)),
+        ]));
+
+        // Row 5: unused_image_max_age_hours
+        let unused_val = if self.cfg.unused_image_max_age_hours == 0 {
+            "dangling only (0 h)".to_string()
+        } else {
+            format!("{} h", self.cfg.unused_image_max_age_hours)
+        };
+        sel_to_line.push(lines.len());
+        line_to_sel.push(Some(5));
+        lines.push(Line::from(vec![
+            Span::styled("       Unused image max age:       ", row_style(5, self.cfg.prune_images)),
+            Span::styled(
+                format!("< {unused_val} >"),
+                if self.sel == 5 {
+                    Style::default().bg(Color::Indexed(238)).fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Cyan)
+                },
+            ),
+        ]));
+
+        // Row 6: prune_build_cache toggle
+        let box6 = if self.cfg.prune_build_cache { "[x]" } else { "[ ]" };
+        sel_to_line.push(lines.len());
+        line_to_sel.push(Some(6));
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {box6}  "), row_style(6, self.cfg.prune_build_cache)),
+            Span::styled("Prune unused build cache", row_style(6, self.cfg.prune_build_cache)),
+        ]));
+
+        lines.push(Line::from(""));
+        line_to_sel.push(None);
+
+        // Row 7: [ Save settings ]
+        let save_label = if self.dirty() {
+            "  [ Save settings * ]  "
+        } else {
+            "  [ Save settings ]  "
+        };
+        let save_style = if self.sel == STORAGE_ROW_SAVE {
+            Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        };
+        sel_to_line.push(lines.len());
+        line_to_sel.push(Some(STORAGE_ROW_SAVE));
+        lines.push(Line::from(Span::styled(save_label, save_style)));
+
+        // Row 8: [ Run cleanup now ]
+        let run_style = if self.sel == STORAGE_ROW_RUN {
+            Style::default().bg(Color::Green).fg(Color::Black).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+        };
+        sel_to_line.push(lines.len());
+        line_to_sel.push(Some(STORAGE_ROW_RUN));
+        lines.push(Line::from(Span::styled("  [ Run cleanup now ]  ", run_style)));
+
+        (lines, line_to_sel, sel_to_line)
+    }
+}
+
+enum StorageAction {
+    Continue,
+    Close,
+    Save,
+    RunNow,
+}
+
+fn open_storage_modal(st: &mut State) {
+    let ws = st.cwd_config.parent();
+    let cfg = crate::config::Config::load_cleanup_config(ws);
+    st.cleanup_config = cfg.clone();
+    st.storage = Some(StorageModal::new(&cfg));
+}
+
+fn persist_storage_modal(st: &mut State) -> bool {
+    let Some(m) = st.storage.as_mut() else {
+        return false;
+    };
+    let cfg = m.cfg.clone();
+    let res = match m.save_path_override.as_deref() {
+        None => crate::config::Config::save_cleanup_config(&cfg),
+        Some(p) => crate::config::Config::save_cleanup_config_to(p, &cfg),
+    };
+    match res {
+        Ok(()) => {
+            m.saved = cfg.clone();
+            m.status = Some(format!(
+                "saved [cleanup] to ~/.nemesis8/config.toml (auto={}, min={} GiB)",
+                cfg.auto, cfg.min_free_gb
+            ));
+            st.cleanup_config = cfg;
+            true
+        }
+        Err(e) => {
+            m.status = Some(format!("could not save [cleanup]: {e}"));
+            false
+        }
+    }
+}
+
+fn storage_on_key(m: &mut StorageModal, code: KeyCode, mods: KeyModifiers) -> StorageAction {
+    if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
+        return StorageAction::Close;
+    }
+    let big = mods.contains(KeyModifiers::SHIFT);
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => StorageAction::Close,
+        KeyCode::Up => {
+            m.sel = m.sel.saturating_sub(1);
+            StorageAction::Continue
+        }
+        KeyCode::Down => {
+            if m.sel < STORAGE_ROW_RUN {
+                m.sel += 1;
+            }
+            StorageAction::Continue
+        }
+        KeyCode::Home => {
+            m.sel = 0;
+            StorageAction::Continue
+        }
+        KeyCode::End => {
+            m.sel = STORAGE_ROW_RUN;
+            StorageAction::Continue
+        }
+        KeyCode::Left | KeyCode::Char('-') => {
+            m.adjust(m.sel, -1, big);
+            StorageAction::Continue
+        }
+        KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => {
+            m.adjust(m.sel, 1, big);
+            StorageAction::Continue
+        }
+        KeyCode::PageUp => {
+            m.adjust(m.sel, 1, true);
+            StorageAction::Continue
+        }
+        KeyCode::PageDown => {
+            m.adjust(m.sel, -1, true);
+            StorageAction::Continue
+        }
+        KeyCode::Char('s') => StorageAction::Save,
+        KeyCode::Char(' ') => {
+            if m.sel == STORAGE_ROW_SAVE {
+                StorageAction::Save
+            } else if m.sel == STORAGE_ROW_RUN {
+                StorageAction::RunNow
+            } else {
+                m.adjust(m.sel, 1, false);
+                StorageAction::Continue
+            }
+        }
+        KeyCode::Enter => {
+            if m.sel == STORAGE_ROW_SAVE {
+                StorageAction::Save
+            } else if m.sel == STORAGE_ROW_RUN {
+                StorageAction::RunNow
+            } else {
+                m.adjust(m.sel, 1, false);
+                StorageAction::Continue
+            }
+        }
+        _ => StorageAction::Continue,
+    }
+}
+
+fn handle_storage_key_input(st: &mut State, code: KeyCode, mods: KeyModifiers) -> Option<Flow> {
+    let action = {
+        let Some(m) = st.storage.as_mut() else {
+            return None;
+        };
+        storage_on_key(m, code, mods)
+    };
+    match action {
+        StorageAction::Continue => Some(Flow::Continue),
+        StorageAction::Close => {
+            st.storage = None;
+            Some(Flow::Continue)
+        }
+        StorageAction::Save => {
+            persist_storage_modal(st);
+            Some(Flow::Continue)
+        }
+        StorageAction::RunNow => {
+            if st.storage.as_ref().is_some_and(StorageModal::dirty) {
+                let _ = persist_storage_modal(st);
+            }
+            let opts = st
+                .storage
+                .as_ref()
+                .map(StorageModal::cleanup_options_now)
+                .unwrap_or_else(|| crate::cleanup::CleanupOptions::from_config(&st.cleanup_config));
+            st.storage = None;
+            Some(Flow::Return(Some(Outcome::Cleanup(opts))))
+        }
+    }
+}
+
+fn handle_storage_mouse_input(st: &mut State, m: event::MouseEvent) -> Option<Flow> {
+    let (col, row) = (m.column, m.row);
+    let action = {
+        let Some(s) = st.storage.as_mut() else {
+            return None;
+        };
+        let modal = s.last_modal.get();
+        let list = s.last_list.get();
+        match m.kind {
+            MouseEventKind::ScrollDown => {
+                if s.sel < STORAGE_ROW_RUN {
+                    s.sel += 1;
+                }
+                StorageAction::Continue
+            }
+            MouseEventKind::ScrollUp => {
+                s.sel = s.sel.saturating_sub(1);
+                StorageAction::Continue
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !hit(modal, col, row) {
+                    StorageAction::Close
+                } else if hit(list, col, row) {
+                    let (_, line_to_sel, _) = s.doc(st.disk_telemetry.as_ref());
+                    let doc_line = s.scroll.get() + (row - list.y) as usize;
+                    match line_to_sel.get(doc_line).copied().flatten() {
+                        Some(idx) if idx == STORAGE_ROW_SAVE => {
+                            s.sel = idx;
+                            StorageAction::Save
+                        }
+                        Some(idx) if idx == STORAGE_ROW_RUN => {
+                            s.sel = idx;
+                            StorageAction::RunNow
+                        }
+                        Some(idx) => {
+                            s.sel = idx;
+                            s.adjust(idx, 1, false);
+                            StorageAction::Continue
+                        }
+                        None => StorageAction::Continue,
+                    }
+                } else {
+                    StorageAction::Continue
+                }
+            }
+            _ => StorageAction::Continue,
+        }
+    };
+    match action {
+        StorageAction::Continue => Some(Flow::Continue),
+        StorageAction::Close => {
+            st.storage = None;
+            Some(Flow::Continue)
+        }
+        StorageAction::Save => {
+            persist_storage_modal(st);
+            Some(Flow::Continue)
+        }
+        StorageAction::RunNow => {
+            if st.storage.as_ref().is_some_and(StorageModal::dirty) {
+                let _ = persist_storage_modal(st);
+            }
+            let opts = st
+                .storage
+                .as_ref()
+                .map(StorageModal::cleanup_options_now)
+                .unwrap_or_else(|| crate::cleanup::CleanupOptions::from_config(&st.cleanup_config));
+            st.storage = None;
+            Some(Flow::Return(Some(Outcome::Cleanup(opts))))
+        }
+    }
+}
+
+fn draw_storage(f: &mut ratatui::Frame, area: Rect, st: &State) {
+    let Some(s) = st.storage.as_ref() else {
+        return;
+    };
+    let (lines, _, sel_to_line) = s.doc(st.disk_telemetry.as_ref());
+    let total = lines.len();
+    let modal_w = 78u16.min(area.width.saturating_sub(2)).max(24);
+    let ideal_h = (total as u16) + 6;
+    let modal_h = ideal_h.min(area.height.saturating_sub(2)).max(12);
+    let modal = centered(area, modal_w, modal_h);
+    s.last_modal.set(modal);
+
+    f.render_widget(Clear, modal);
+    let border_color = match st
+        .disk_telemetry
+        .as_ref()
+        .map(|t| t.severity(s.cfg.min_free_gb))
+    {
+        Some(crate::cleanup::DiskSeverity::Critical) => Color::Red,
+        Some(crate::cleanup::DiskSeverity::Warning) => Color::Yellow,
+        _ => Color::Cyan,
+    };
+    f.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_color))
+            .title("  Storage & Auto-Purge  "),
+        modal,
+    );
+
+    let inner = Rect::new(
+        modal.x + 2,
+        modal.y + 1,
+        modal.width.saturating_sub(4),
+        modal.height.saturating_sub(2),
+    );
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "↑↓ select · ←→ / -+ adjust · Space toggle · s save · Esc close",
+            Style::default().fg(Color::Indexed(244)),
+        ))),
+        rows[0],
+    );
+
+    let list_r = rows[1];
+    s.last_list.set(list_r);
+    let avail = list_r.height as usize;
+    s.last_page_step.set(avail.saturating_sub(1).max(1));
+
+    let target_line = sel_to_line.get(s.sel).copied().unwrap_or(0);
+    let scroll = build_clamp_scroll(s.scroll.get(), target_line, total, avail);
+    s.scroll.set(scroll);
+
+    let end = (scroll + avail).min(total);
+    let slice: Vec<Line<'static>> = lines[scroll..end].to_vec();
+    f.render_widget(Paragraph::new(slice), list_r);
+
+    let footer = match s.status.as_deref() {
+        Some(msg) if !msg.is_empty() => {
+            Line::from(Span::styled(msg, Style::default().fg(Color::Yellow)))
+        }
+        _ => Line::from(Span::styled(
+            "Sessions in ~/.nemesis8/home are preserved (always resumable via `n8 resume`).",
+            Style::default().fg(Color::Indexed(244)),
+        )),
+    };
+    f.render_widget(Paragraph::new(footer), rows[2]);
+}
 // ── tools picker ─────────────────────────────────────────────────────────────
 
 /// Short label for a `.nemesis8.toml` path: its workspace directory name.
@@ -3977,7 +4731,9 @@ fn on_key(
     if st.build.is_some() {
         return handle_build_key_input(st, code, mods);
     }
-
+    if st.storage.is_some() {
+        return handle_storage_key_input(st, code, mods);
+    }
     // New-session modal swallows all keys until closed/launched.
     if st.modal.is_some() {
         let np = st.providers.len().max(1);
@@ -4477,6 +5233,7 @@ fn on_key(
             open_tools_for(st, tgt);
         }
         KeyCode::Char('b') => open_build_modal(st),
+        KeyCode::Char('s') => open_storage_modal(st),
         KeyCode::Char('e') => return Some(Flow::Return(Some(Outcome::LogPane))),
         KeyCode::Char('/') => st.filtering = true,
         KeyCode::Tab | KeyCode::BackTab => st.tab = 1 - st.tab,
@@ -4579,6 +5336,7 @@ fn menu_select(st: &mut State, menu: usize, item: usize) -> Flow {
                     GatewayConfirm::Start
                 })
             }
+            4 => open_storage_modal(st),
             3 => open_config(st, ConfigMode::Init),
             _ => {}
         },
@@ -4662,6 +5420,9 @@ fn on_mouse(
     // click outside the box closes it in place (the TUI keeps running).
     if st.build.is_some() {
         return handle_build_mouse_input(st, m);
+    }
+    if st.storage.is_some() {
+        return handle_storage_mouse_input(st, m);
     }
     // Tools picker: click a row to toggle it, wheel to scroll, click-outside to
     // close. The add-server form is keyboard-only, so swallow clicks there.
@@ -5020,6 +5781,12 @@ fn on_mouse(
                     return Some(Flow::Continue);
                 }
                 st.menu_open = None;
+            // Bottom disk telemetry badge? Click opens Storage & cleanup modal.
+            if hit(st.last_disk_badge.get(), col, row) {
+                st.menu_open = None;
+                open_storage_modal(st);
+                return Some(Flow::Continue);
+            }
                 return Some(Flow::Continue);
             }
             // Open dropdown item?
@@ -5335,6 +6102,10 @@ mod tests {
             remote_status: Vec::new(),
             agent_hosts: HashMap::new(),
             sess_click_map: Vec::new(),
+            storage: None,
+            disk_telemetry: None,
+            cleanup_config: crate::config::CleanupConfig::default(),
+            last_disk_badge: std::cell::Cell::new(Rect::default()),
         }
     }
 
@@ -5767,5 +6538,149 @@ mod filter_running_tests {
         // name + empty query still work
         assert_eq!(filter_running(&running, "tapir"), vec![1]);
         assert_eq!(filter_running(&running, "").len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod storage_modal_tests {
+    use super::*;
+    use crate::cleanup::{DiskProbe, DiskTelemetry, RuntimeDiskUsage};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn test_state_with_disk(free_gb: u64) -> State {
+        let mut st = State {
+            tab: 0,
+            sel: [0, 0],
+            tstate: [TableState::default(), TableState::default()],
+            query: String::new(),
+            filtering: false,
+            menu_open: None,
+            menu_sel: 0,
+            status: String::new(),
+            menu_x: Vec::new(),
+            detail: None,
+            confirm_kill: None,
+            confirm_delete: None,
+            confirm_gateway: None,
+            needs_config_prompt: false,
+            pin_sel: None,
+            help: None,
+            modal: None,
+            providers: Vec::new(),
+            app_names: Vec::new(),
+            models: None,
+            dflt_provider: 0,
+            dflt_model: String::new(),
+            dflt_danger: false,
+            tools: None,
+            config: None,
+            build: None,
+            avail_tools: Vec::new(),
+            cwd_config: PathBuf::from("/tmp/n8-storage-test/.nemesis8.toml"),
+            provider_hints: HashMap::new(),
+            gateway_port: 9801,
+            gateway_status: String::new(),
+            remotes: Vec::new(),
+            remote_status: Vec::new(),
+            agent_hosts: HashMap::new(),
+            sess_click_map: Vec::new(),
+            storage: None,
+            disk_telemetry: Some(DiskTelemetry {
+                runtime: "docker".to_string(),
+                backend_label: "Docker WSL2".to_string(),
+                probes: vec![DiskProbe {
+                    label: "D:\\ (Docker data)".to_string(),
+                    path: "D:\\Docker".to_string(),
+                    free_bytes: free_gb * GIB,
+                    total_bytes: 731 * GIB,
+                }],
+                lowest: Some(DiskProbe {
+                    label: "D:\\ (Docker data)".to_string(),
+                    path: "D:\\Docker".to_string(),
+                    free_bytes: free_gb * GIB,
+                    total_bytes: 731 * GIB,
+                }),
+                runtime_df: Some(RuntimeDiskUsage {
+                    images_count: 10,
+                    unused_images_count: 6,
+                    images_total_bytes: 120 * GIB,
+                    images_reclaimable_bytes: 80 * GIB,
+                    containers_total_bytes: 2 * GIB,
+                    build_cache_total_bytes: 30 * GIB,
+                    build_cache_reclaimable_bytes: 25 * GIB,
+                    total_reclaimable_bytes: 105 * GIB,
+                }),
+            }),
+            cleanup_config: crate::config::CleanupConfig::default(),
+            last_disk_badge: std::cell::Cell::new(Rect::default()),
+        };
+        st.cleanup_config.min_free_gb = 50;
+        st
+    }
+
+    #[test]
+    fn disk_badge_shows_critical_warning_and_ok_styling() {
+        let cfg = crate::config::CleanupConfig::default(); // min_free_gb = 50
+
+        let crit = test_state_with_disk(34);
+        let (spans, _) = disk_badge_spans(crit.disk_telemetry.as_ref(), &cfg);
+        assert_eq!(spans[0].style.bg, Some(Color::Red));
+        assert!(spans[0].content.contains("D:\\"));
+        assert!(spans[0].content.contains("<50G!"));
+
+        let warn = test_state_with_disk(60);
+        let (spans, _) = disk_badge_spans(warn.disk_telemetry.as_ref(), &cfg);
+        assert_eq!(spans[0].style.fg, Some(Color::Yellow));
+        assert!(spans[0].content.contains("min 50G"));
+
+        let ok = test_state_with_disk(150);
+        let (spans, _) = disk_badge_spans(ok.disk_telemetry.as_ref(), &cfg);
+        assert_eq!(spans[0].style.fg, Some(Color::Green));
+        assert!(spans[1].content.contains("150.0G free"));
+    }
+
+    #[test]
+    fn storage_modal_menu_and_threshold_persistence_work() {
+        let mut st = test_state_with_disk(34);
+        let flow = menu_select(&mut st, 1, 4); // Config ▸ Storage & cleanup
+        assert!(matches!(flow, Flow::Continue));
+        assert!(st.storage.is_some());
+        assert!(KEYS.iter().any(|(k, w, bar)| *k == "s" && *w == "storage" && *bar == Bar::Bot));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        st.storage.as_mut().unwrap().save_path_override = Some(cfg_path.clone());
+
+        // Row 0: toggle auto off, Row 1: raise min_free_gb by 25 GiB (Shift+Right)
+        let _ = handle_storage_key_input(&mut st, KeyCode::Char(' '), KeyModifiers::NONE);
+        let _ = handle_storage_key_input(&mut st, KeyCode::Down, KeyModifiers::NONE);
+        let _ = handle_storage_key_input(&mut st, KeyCode::Right, KeyModifiers::SHIFT);
+        assert!(!st.storage.as_ref().unwrap().cfg.auto);
+        assert_eq!(st.storage.as_ref().unwrap().cfg.min_free_gb, 75);
+
+        // Save via 's'
+        let _ = handle_storage_key_input(&mut st, KeyCode::Char('s'), KeyModifiers::NONE);
+        assert!(!st.storage.as_ref().unwrap().dirty());
+        assert_eq!(st.cleanup_config.min_free_gb, 75);
+        assert!(!st.cleanup_config.auto);
+
+        let reloaded = crate::config::Config::load_cleanup_config_from(&cfg_path, None);
+        assert_eq!(reloaded.min_free_gb, 75);
+        assert!(!reloaded.auto);
+
+        // Navigate to [ Run cleanup now ] and press Enter → Outcome::Cleanup
+        let _ = handle_storage_key_input(&mut st, KeyCode::End, KeyModifiers::NONE);
+        let flow = handle_storage_key_input(&mut st, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(st.storage.is_none());
+        match flow {
+            Some(Flow::Return(Some(Outcome::Cleanup(opts)))) => {
+                assert_eq!(opts.min_free_gb, 75);
+                assert!(opts.include_idle);
+                assert!(opts.prune_images);
+                assert!(opts.prune_build_cache);
+            }
+            _ => panic!("expected Outcome::Cleanup"),
+        }
     }
 }

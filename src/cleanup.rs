@@ -34,7 +34,6 @@ use crate::docker::{DockerOps, LABEL_SESSION_ID};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const DOCKER_OP_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// Options governing a cleanup pass (both explicit `n8 cleanup` and automatic
 /// low-disk preflight).
 #[derive(Debug, Clone)]
@@ -54,6 +53,11 @@ pub struct CleanupOptions {
     pub idle_max_age_hours: u64,
     /// Prune dangling images (untagged old layers) after removing containers.
     pub prune_images: bool,
+    /// Also prune unused tagged images older than this many hours during
+    /// low-space or `--include-idle` cleanup (`0` = dangling only).
+    pub unused_image_max_age_hours: u64,
+    /// Prune unused container build cache after removing containers.
+    pub prune_build_cache: bool,
 }
 
 impl CleanupOptions {
@@ -66,12 +70,14 @@ impl CleanupOptions {
             include_idle: false,
             idle_max_age_hours: cfg.idle_max_age_hours,
             prune_images: cfg.prune_images,
+            unused_image_max_age_hours: cfg.unused_image_max_age_hours,
+            prune_build_cache: cfg.prune_build_cache,
         }
     }
 }
 
 /// Free-space probe for a monitored filesystem path.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DiskProbe {
     pub label: String,
     pub path: String,
@@ -83,9 +89,94 @@ impl DiskProbe {
     pub fn free_gb(&self) -> f64 {
         self.free_bytes as f64 / GIB as f64
     }
+
+    pub fn total_gb(&self) -> f64 {
+        self.total_bytes as f64 / GIB as f64
+    }
+
+    pub fn used_pct(&self) -> u8 {
+        if self.total_bytes == 0 {
+            return 0;
+        }
+        let used = self.total_bytes.saturating_sub(self.free_bytes);
+        ((used as f64 / self.total_bytes as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8
+    }
+
+    /// Short drive/mount token for compact TUI badges (e.g. `D:\` or `/var/lib/docker`).
+    pub fn short_drive(&self) -> &str {
+        self.label
+            .split(" (")
+            .next()
+            .unwrap_or(&self.label)
+            .trim()
+    }
 }
 
-/// Metadata collected for a single `nemesis8` container to decide staleness.
+/// Alert level for free disk space relative to the user's configured
+/// `min_free_gb` threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskSeverity {
+    Ok,
+    Warning,
+    Critical,
+}
+
+/// Classify free space against `min_free_gb`:
+/// - `Critical` when free space is below `min_free_gb`
+/// - `Warning` when approaching `min_free_gb` (< max(1.5x, +15 GiB))
+/// - `Ok` otherwise (or when `min_free_gb == 0`)
+pub fn classify_disk_severity(free_bytes: u64, min_free_gb: u64) -> DiskSeverity {
+    if min_free_gb == 0 {
+        return DiskSeverity::Ok;
+    }
+    let crit_bytes = min_free_gb.saturating_mul(GIB);
+    if free_bytes < crit_bytes {
+        return DiskSeverity::Critical;
+    }
+    let warn_gb = (min_free_gb.saturating_mul(3) / 2).max(min_free_gb.saturating_add(15));
+    let warn_bytes = warn_gb.saturating_mul(GIB);
+    if free_bytes < warn_bytes {
+        DiskSeverity::Warning
+    } else {
+        DiskSeverity::Ok
+    }
+}
+
+/// Summarized container runtime `system df` usage & reclaimable bytes.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct RuntimeDiskUsage {
+    pub images_count: usize,
+    pub unused_images_count: usize,
+    pub images_total_bytes: u64,
+    pub images_reclaimable_bytes: u64,
+    pub containers_total_bytes: u64,
+    pub build_cache_total_bytes: u64,
+    pub build_cache_reclaimable_bytes: u64,
+    pub total_reclaimable_bytes: u64,
+}
+
+/// Live storage telemetry snapshot rendered by the Control Room TUI.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DiskTelemetry {
+    pub runtime: String,
+    pub backend_label: String,
+    /// Monitored drives/storage roots sorted lowest free space first.
+    pub probes: Vec<DiskProbe>,
+    pub lowest: Option<DiskProbe>,
+    pub runtime_df: Option<RuntimeDiskUsage>,
+}
+
+impl DiskTelemetry {
+    pub fn severity(&self, min_free_gb: u64) -> DiskSeverity {
+        self.lowest
+            .as_ref()
+            .map(|p| classify_disk_severity(p.free_bytes, min_free_gb))
+            .unwrap_or(DiskSeverity::Ok)
+    }
+}
 #[derive(Debug, Clone)]
 pub struct ContainerCandidate {
     pub id: String,
@@ -131,6 +222,7 @@ pub struct CleanupReport {
     pub containers: Vec<CleanedContainer>,
     pub images_deleted: usize,
     pub space_reclaimed_bytes: u64,
+    pub build_cache_reclaimed_bytes: u64,
     pub skipped_recent: usize,
 }
 
@@ -138,8 +230,12 @@ impl CleanupReport {
     pub fn removed_count(&self) -> usize {
         self.containers.iter().filter(|c| c.removed).count()
     }
-}
 
+    pub fn total_reclaimed_bytes(&self) -> u64 {
+        self.space_reclaimed_bytes
+            .saturating_add(self.build_cache_reclaimed_bytes)
+    }
+}
 /// Pure decision function: partition `nemesis8` containers into stale
 /// candidates (oldest first) and recently-active count.
 pub fn select_stale_containers(
@@ -214,7 +310,7 @@ pub async fn maybe_auto_cleanup(
     if !cfg.auto {
         return Ok(None);
     }
-    let Some(probe) = lowest_free_disk() else {
+    let Some(probe) = lowest_free_disk_for_runtime(&docker.runtime_binary, None) else {
         return Ok(None);
     };
     let threshold_bytes = cfg.min_free_gb.saturating_mul(GIB);
@@ -228,7 +324,11 @@ pub async fn maybe_auto_cleanup(
         probe.label,
         probe.free_gb(),
         cfg.min_free_gb,
-        if cfg.prune_images { " & dangling images" } else { "" },
+        if cfg.prune_images {
+            " & unused/dangling images"
+        } else {
+            ""
+        },
     );
 
     let opts = CleanupOptions {
@@ -239,14 +339,17 @@ pub async fn maybe_auto_cleanup(
         include_idle: true,
         idle_max_age_hours: cfg.idle_max_age_hours,
         prune_images: cfg.prune_images,
+        unused_image_max_age_hours: cfg.unused_image_max_age_hours,
+        prune_build_cache: cfg.prune_build_cache,
     };
     let report = run_cleanup(docker, &opts).await?;
     let removed = report.removed_count();
-    if removed > 0 || report.images_deleted > 0 || report.space_reclaimed_bytes > 0 {
+    let total_reclaimed = report.total_reclaimed_bytes();
+    if removed > 0 || report.images_deleted > 0 || total_reclaimed > 0 {
         eprintln!(
-            "[nemesis8] cleanup complete: removed {removed} container(s), {} dangling image(s), reclaimed {}",
+            "[nemesis8] cleanup complete: removed {removed} container(s), {} image(s), reclaimed {}",
             report.images_deleted,
-            format_bytes(report.space_reclaimed_bytes),
+            format_bytes(total_reclaimed),
         );
     } else {
         eprintln!(
@@ -258,7 +361,8 @@ pub async fn maybe_auto_cleanup(
 
 /// Run a cleanup pass against the local Docker/Podman daemon.
 pub async fn run_cleanup(docker: &DockerOps, opts: &CleanupOptions) -> Result<CleanupReport> {
-    let disk = lowest_free_disk();
+    let runtime_root = probe_daemon_storage_root(docker).await;
+    let disk = lowest_free_disk_for_runtime(&docker.runtime_binary, runtime_root.as_deref());
     if opts.if_low {
         if let Some(ref d) = disk {
             let threshold_bytes = opts.min_free_gb.saturating_mul(GIB);
@@ -272,12 +376,12 @@ pub async fn run_cleanup(docker: &DockerOps, opts: &CleanupOptions) -> Result<Cl
                     containers: Vec::new(),
                     images_deleted: 0,
                     space_reclaimed_bytes: 0,
+                    build_cache_reclaimed_bytes: 0,
                     skipped_recent: 0,
                 });
             }
         }
     }
-
     let now_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -358,12 +462,23 @@ pub async fn run_cleanup(docker: &DockerOps, opts: &CleanupOptions) -> Result<Cl
     }
 
     let (images_deleted, space_reclaimed_bytes) = if opts.prune_images && !opts.dry_run {
-        prune_dangling_images(docker).await
+        let include_unused = opts.unused_image_max_age_hours > 0 && (opts.include_idle || opts.if_low);
+        prune_images(docker, opts.unused_image_max_age_hours, include_unused).await
     } else {
         (0, 0)
     };
 
-    let disk_after = if opts.dry_run { None } else { lowest_free_disk() };
+    let build_cache_reclaimed_bytes = if opts.prune_build_cache && !opts.dry_run {
+        prune_build_cache(&docker.runtime_binary, opts.unused_image_max_age_hours).await
+    } else {
+        0
+    };
+
+    let disk_after = if opts.dry_run {
+        None
+    } else {
+        lowest_free_disk_for_runtime(&docker.runtime_binary, runtime_root.as_deref())
+    };
 
     Ok(CleanupReport {
         triggered: true,
@@ -374,6 +489,7 @@ pub async fn run_cleanup(docker: &DockerOps, opts: &CleanupOptions) -> Result<Cl
         containers: cleaned,
         images_deleted,
         space_reclaimed_bytes,
+        build_cache_reclaimed_bytes,
         skipped_recent,
     })
 }
@@ -492,29 +608,275 @@ fn remove_empty_workspace_stub(name: &str) {
     }
 }
 
-async fn prune_dangling_images(docker: &DockerOps) -> (usize, u64) {
+async fn prune_images(
+    docker: &DockerOps,
+    unused_max_age_hours: u64,
+    include_unused: bool,
+) -> (usize, u64) {
     use bollard::image::PruneImagesOptions;
 
-    let mut filters = HashMap::new();
-    filters.insert("dangling".to_string(), vec!["true".to_string()]);
-    let opts = PruneImagesOptions { filters };
+    let mut total_deleted = 0usize;
+    let mut total_reclaimed = 0u64;
 
-    let Ok(Ok(res)) = tokio::time::timeout(
+    // 1. Always prune dangling (untagged) layers first.
+    let mut dangling_filters = HashMap::new();
+    dangling_filters.insert("dangling".to_string(), vec!["true".to_string()]);
+    if let Ok(Ok(res)) = tokio::time::timeout(
         Duration::from_secs(60),
-        docker.docker().prune_images(Some(opts)),
+        docker
+            .docker()
+            .prune_images(Some(PruneImagesOptions { filters: dangling_filters })),
     )
     .await
-    else {
-        return (0, 0);
-    };
+    {
+        total_deleted += res
+            .images_deleted
+            .as_ref()
+            .map(|items| items.iter().filter(|i| i.deleted.is_some()).count())
+            .unwrap_or(0);
+        total_reclaimed = total_reclaimed.saturating_add(res.space_reclaimed.unwrap_or(0).max(0) as u64);
+    }
 
-    let deleted = res
-        .images_deleted
-        .as_ref()
-        .map(|items| items.iter().filter(|i| i.deleted.is_some()).count())
-        .unwrap_or(0);
-    let reclaimed = res.space_reclaimed.unwrap_or(0).max(0) as u64;
-    (deleted, reclaimed)
+    // 2. Under low-space / aggressive cleanup, also prune unused tagged images
+    // older than `unused_max_age_hours` (e.g. >72h stale images).
+    if include_unused && unused_max_age_hours > 0 {
+        let mut unused_filters = HashMap::new();
+        unused_filters.insert("dangling".to_string(), vec!["false".to_string()]);
+        unused_filters.insert(
+            "until".to_string(),
+            vec![format!("{unused_max_age_hours}h")],
+        );
+        if let Ok(Ok(res)) = tokio::time::timeout(
+            Duration::from_secs(60),
+            docker
+                .docker()
+                .prune_images(Some(PruneImagesOptions { filters: unused_filters })),
+        )
+        .await
+        {
+            total_deleted += res
+                .images_deleted
+                .as_ref()
+                .map(|items| items.iter().filter(|i| i.deleted.is_some()).count())
+                .unwrap_or(0);
+            total_reclaimed =
+                total_reclaimed.saturating_add(res.space_reclaimed.unwrap_or(0).max(0) as u64);
+        }
+    }
+
+    (total_deleted, total_reclaimed)
+}
+
+/// Prune unused container build cache via `<runtime> builder prune -f` (bounded
+/// by a 60s timeout). Returns reclaimed bytes when reported by the CLI, or `0`
+/// if unsupported/timed out.
+async fn prune_build_cache(runtime_binary: &str, max_age_hours: u64) -> u64 {
+    let mut cmd = tokio::process::Command::new(runtime_binary);
+    cmd.args(["builder", "prune", "-f"]);
+    if max_age_hours > 0 {
+        cmd.args(["--filter", &format!("until={max_age_hours}h")]);
+    }
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_reclaimed_bytes_from_prune_output(&stdout).unwrap_or(0)
+}
+
+/// Parse `Total reclaimed space: 12.34GB` (Docker / Buildx `builder prune`
+/// output) into bytes.
+pub fn parse_reclaimed_bytes_from_prune_output(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(idx) = lower.find("reclaimed space:") {
+            let rest = line[idx + "reclaimed space:".len()..].trim();
+            if let Some(bytes) = parse_human_size_bytes(rest) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+/// Parse human-readable sizes like `0B`, `512kB`, `12.5MB`, `3.42GB`, `1.2 GiB`.
+pub fn parse_human_size_bytes(raw: &str) -> Option<u64> {
+    let tok = raw.split_whitespace().next()?.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    let split = tok
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(tok.len());
+    let num: f64 = tok[..split].parse().ok()?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    let unit = tok[split..]
+        .trim()
+        .to_ascii_lowercase();
+    let mult: f64 = match unit.as_str() {
+        "" | "b" => 1.0,
+        "kb" | "kib" | "k" => 1024.0,
+        "mb" | "mib" | "m" => 1024.0 * 1024.0,
+        "gb" | "gib" | "g" => 1024.0 * 1024.0 * 1024.0,
+        "tb" | "tib" | "t" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((num * mult).round() as u64)
+}
+
+/// Summarize a Docker/Podman `/system/df` response into total + reclaimable bytes.
+pub fn summarize_system_df(df: &bollard::models::SystemDataUsageResponse) -> RuntimeDiskUsage {
+    let mut usage = RuntimeDiskUsage::default();
+    if let Some(ref imgs) = df.images {
+        usage.images_count = imgs.len();
+        for img in imgs {
+            let sz = img.size.max(0) as u64;
+            let shared = img.shared_size.max(0) as u64;
+            let unique = sz.saturating_sub(shared).max(if shared == 0 { sz } else { 0 });
+            usage.images_total_bytes = usage.images_total_bytes.saturating_add(unique);
+            if img.containers <= 0 {
+                usage.unused_images_count += 1;
+                usage.images_reclaimable_bytes =
+                    usage.images_reclaimable_bytes.saturating_add(unique);
+            }
+        }
+        if let Some(layers) = df.layers_size.filter(|&v| v > 0) {
+            usage.images_total_bytes = layers as u64;
+            usage.images_reclaimable_bytes = usage.images_reclaimable_bytes.min(layers as u64);
+        }
+    }
+    if let Some(ref ctrs) = df.containers {
+        for c in ctrs {
+            let rw = c.size_rw.unwrap_or(0).max(0) as u64;
+            usage.containers_total_bytes = usage.containers_total_bytes.saturating_add(rw);
+        }
+    }
+    if let Some(ref cache) = df.build_cache {
+        for entry in cache {
+            let sz = entry.size.unwrap_or(0).max(0) as u64;
+            usage.build_cache_total_bytes = usage.build_cache_total_bytes.saturating_add(sz);
+            if !entry.in_use.unwrap_or(false) {
+                usage.build_cache_reclaimable_bytes =
+                    usage.build_cache_reclaimable_bytes.saturating_add(sz);
+            }
+        }
+    }
+    usage.total_reclaimable_bytes = usage
+        .images_reclaimable_bytes
+        .saturating_add(usage.build_cache_reclaimable_bytes);
+    usage
+}
+
+/// Query `/system/df` on the active container daemon (bounded to 5s).
+pub async fn probe_runtime_disk_usage(docker: &DockerOps) -> Option<RuntimeDiskUsage> {
+    let res = tokio::time::timeout(Duration::from_secs(5), docker.docker().df())
+        .await
+        .ok()?
+        .ok()?;
+    Some(summarize_system_df(&res))
+}
+
+/// Ask the active daemon for its storage root (`DockerRootDir` on native Linux
+/// Docker, or Podman `graphRoot` / `machine` disk image path on Windows/macOS).
+async fn probe_daemon_storage_root(docker: &DockerOps) -> Option<PathBuf> {
+    if docker.runtime_binary == "podman" {
+        return probe_podman_storage_root().await;
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(Ok(info)) =
+            tokio::time::timeout(Duration::from_secs(3), docker.docker().info()).await
+        {
+            if let Some(dir) = info.docker_root_dir.filter(|s| !s.trim().is_empty()) {
+                let p = PathBuf::from(dir.trim());
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn probe_podman_storage_root() -> Option<PathBuf> {
+    // On Windows/macOS, Podman runs inside a VM (`podman machine`) whose disk
+    // image lives on a host drive — inspect the machine first so we monitor
+    // the actual host drive holding the VM disk.
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::process::Command::new("podman")
+                .args(["machine", "inspect"])
+                .output(),
+        )
+        .await
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                if let Some(img_path) = parse_podman_machine_image_path(&raw) {
+                    let probe_dir = img_path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or(img_path);
+                    if probe_dir.exists() {
+                        return Some(probe_dir);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::process::Command::new("podman")
+            .args(["info", "--format", "{{.Store.GraphRoot}}"])
+            .output(),
+    )
+    .await
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                let p = PathBuf::from(s);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Probe live host-drive free space and runtime `df` reclaimable space for the
+/// Control Room TUI.
+pub async fn probe_disk_telemetry(docker: &DockerOps) -> DiskTelemetry {
+    let runtime_root = probe_daemon_storage_root(docker).await;
+    let probes = probe_all_monitored_disks(&docker.runtime_binary, runtime_root.as_deref());
+    let lowest = probes.first().cloned();
+    let runtime_df = probe_runtime_disk_usage(docker).await;
+    let backend_label = if docker.runtime_binary == "podman" {
+        if cfg!(windows) || cfg!(target_os = "macos") {
+            "Podman machine".to_string()
+        } else {
+            "Podman".to_string()
+        }
+    } else if cfg!(windows) {
+        "Docker WSL2".to_string()
+    } else {
+        "Docker".to_string()
+    };
+    DiskTelemetry {
+        runtime: docker.runtime_binary.clone(),
+        backend_label,
+        probes,
+        lowest,
+        runtime_df,
+    }
 }
 
 /// Parse Docker Desktop's `settings-store.json` / `settings.json` to find the
@@ -533,11 +895,143 @@ pub fn parse_docker_data_dir_from_settings(json: &str) -> Option<PathBuf> {
     None
 }
 
-/// Candidate paths whose underlying filesystems hold Docker data or nemesis8
-/// state. Probing all of them and taking the lowest free space catches the case
-/// where Docker's VHDX lives on a secondary drive (e.g. `D:\`).
-fn monitored_disk_paths() -> Vec<(String, PathBuf)> {
+/// Parse Podman's `storage.conf` (`[storage] graphroot = "..."`) to locate a
+/// custom Podman storage directory.
+pub fn parse_podman_graphroot_from_storage_conf(toml_text: &str) -> Option<PathBuf> {
+    let val: toml::Value = toml::from_str(toml_text).ok()?;
+    let root = val
+        .get("storage")
+        .and_then(|s| s.get("graphroot"))
+        .and_then(|v| v.as_str())?;
+    let trimmed = root.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+/// Parse `podman machine inspect` JSON output for the machine VM disk image
+/// (`ImagePath.Path` or string `ImagePath`).
+pub fn parse_podman_machine_image_path(json: &str) -> Option<PathBuf> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let first = val.as_array().and_then(|arr| arr.first()).unwrap_or(&val);
+    let ip = first.get("ImagePath")?;
+    if let Some(s) = ip.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(s));
+    }
+    if let Some(s) = ip
+        .get("Path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(s));
+    }
+    None
+}
+
+/// Candidate paths whose underlying filesystems hold container runtime data
+/// (Docker WSL2 VHDX, Podman machine/graphRoot, native Linux Docker) or
+/// `nemesis8` state.
+fn monitored_disk_paths_for_runtime(
+    runtime_binary: &str,
+    runtime_root_override: Option<&Path>,
+) -> Vec<(String, PathBuf)> {
     let mut paths = Vec::new();
+    let is_podman = runtime_binary == "podman";
+
+    if let Some(root) = runtime_root_override {
+        if root.exists() {
+            let kind = if is_podman { "Podman storage" } else { "Docker data" };
+            paths.push((kind.to_string(), root.to_path_buf()));
+        }
+    }
+
+    if is_podman {
+        // Check user & system storage.conf for custom graphroot.
+        let mut conf_candidates = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            conf_candidates.push(home.join(".config").join("containers").join("storage.conf"));
+        }
+        #[cfg(not(windows))]
+        conf_candidates.push(PathBuf::from("/etc/containers/storage.conf"));
+
+        for conf in conf_candidates {
+            if let Ok(raw) = std::fs::read_to_string(&conf) {
+                if let Some(dir) = parse_podman_graphroot_from_storage_conf(&raw) {
+                    if dir.exists() {
+                        paths.push(("Podman storage".to_string(), dir));
+                        break;
+                    }
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                let p = PathBuf::from(local)
+                    .join("containers")
+                    .join("podman")
+                    .join("machine");
+                if p.exists() {
+                    paths.push(("Podman machine".to_string(), p));
+                }
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            if let Ok(xdg_data) = std::env::var("XDG_DATA_HOME") {
+                let p = PathBuf::from(xdg_data).join("containers").join("storage");
+                if p.exists() {
+                    paths.push(("Podman storage".to_string(), p));
+                }
+            } else if let Some(home) = dirs::home_dir() {
+                let p = home
+                    .join(".local")
+                    .join("share")
+                    .join("containers")
+                    .join("storage");
+                if p.exists() {
+                    paths.push(("Podman storage".to_string(), p));
+                }
+            }
+            let sys_podman = PathBuf::from("/var/lib/containers/storage");
+            if sys_podman.exists() {
+                paths.push(("Podman storage".to_string(), sys_podman));
+            }
+        }
+    } else {
+        #[cfg(windows)]
+        {
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                for fname in ["settings-store.json", "settings.json"] {
+                    let p = PathBuf::from(&appdata).join("Docker").join(fname);
+                    if let Ok(raw) = std::fs::read_to_string(&p) {
+                        if let Some(dir) = parse_docker_data_dir_from_settings(&raw) {
+                            if dir.exists() {
+                                paths.push(("Docker data".to_string(), dir));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                let p = PathBuf::from(local).join("Docker");
+                if p.exists() {
+                    paths.push(("Docker local".to_string(), p));
+                }
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            let docker_var = PathBuf::from("/var/lib/docker");
+            if docker_var.exists() {
+                paths.push(("Docker data".to_string(), docker_var));
+            }
+        }
+    }
+
     let n8_root = crate::paths::nemesis_root();
     if n8_root.exists() {
         paths.push(("nemesis8 home".to_string(), n8_root));
@@ -545,55 +1039,65 @@ fn monitored_disk_paths() -> Vec<(String, PathBuf)> {
         paths.push(("home".to_string(), home));
     }
 
-    #[cfg(windows)]
-    {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            for fname in ["settings-store.json", "settings.json"] {
-                let p = PathBuf::from(&appdata).join("Docker").join(fname);
-                if let Ok(raw) = std::fs::read_to_string(&p) {
-                    if let Some(dir) = parse_docker_data_dir_from_settings(&raw) {
-                        if dir.exists() {
-                            paths.push(("Docker data".to_string(), dir));
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let p = PathBuf::from(local).join("Docker");
-            if p.exists() {
-                paths.push(("Docker local".to_string(), p));
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        let docker_var = PathBuf::from("/var/lib/docker");
-        if docker_var.exists() {
-            paths.push(("Docker data".to_string(), docker_var));
-        }
-    }
-
     paths
 }
 
-/// Probe monitored drives and return the one with the lowest free space.
-pub fn lowest_free_disk() -> Option<DiskProbe> {
-    monitored_disk_paths()
+/// Probe all distinct monitored drives/storage roots for `runtime_binary`,
+/// deduplicated by volume/total-size + drive key and sorted lowest free space
+/// first.
+pub fn probe_all_monitored_disks(
+    runtime_binary: &str,
+    runtime_root_override: Option<&Path>,
+) -> Vec<DiskProbe> {
+    let mut probes: Vec<DiskProbe> = Vec::new();
+    let mut seen_keys: Vec<(String, u64)> = Vec::new();
+
+    for (kind, path) in monitored_disk_paths_for_runtime(runtime_binary, runtime_root_override) {
+        let Some((free, total)) = disk_free_and_total(&path) else {
+            continue;
+        };
+        let drive = disk_label(&path);
+        // Deduplicate entries on the same underlying filesystem (keep the
+        // first/most specific runtime label, e.g. `D:\ (Docker data)` before
+        // generic labels).
+        let dedup_key = if cfg!(windows) {
+            (drive.to_ascii_uppercase(), total)
+        } else {
+            // On Linux/macOS, two paths on the same mount share exact `total`
+            // and nearly identical `free`; dedup by `(total, free / 64MiB)`.
+            (format!("fs:{total}:{}", free / (64 * 1024 * 1024)), total)
+        };
+        if seen_keys.iter().any(|k| k == &dedup_key) {
+            continue;
+        }
+        seen_keys.push(dedup_key);
+        probes.push(DiskProbe {
+            label: format!("{drive} ({kind})"),
+            path: path.to_string_lossy().to_string(),
+            free_bytes: free,
+            total_bytes: total,
+        });
+    }
+
+    probes.sort_by_key(|p| p.free_bytes);
+    probes
+}
+
+/// Probe monitored drives for `runtime_binary` and return the one with the
+/// lowest free space.
+pub fn lowest_free_disk_for_runtime(
+    runtime_binary: &str,
+    runtime_root_override: Option<&Path>,
+) -> Option<DiskProbe> {
+    probe_all_monitored_disks(runtime_binary, runtime_root_override)
         .into_iter()
-        .filter_map(|(kind, path)| {
-            let (free, total) = disk_free_and_total(&path)?;
-            let label = format!("{} ({})", disk_label(&path), kind);
-            Some(DiskProbe {
-                label,
-                path: path.to_string_lossy().to_string(),
-                free_bytes: free,
-                total_bytes: total,
-            })
-        })
-        .min_by_key(|p| p.free_bytes)
+        .next()
+}
+
+/// Probe monitored drives (defaulting to the detected container runtime) and
+/// return the one with the lowest free space.
+pub fn lowest_free_disk() -> Option<DiskProbe> {
+    lowest_free_disk_for_runtime(crate::docker::detect_runtime_binary(), None)
 }
 
 fn disk_label(path: &Path) -> String {
@@ -725,6 +1229,8 @@ mod tests {
             include_idle: false,
             idle_max_age_hours: 72,
             prune_images: true,
+            unused_image_max_age_hours: 72,
+            prune_build_cache: true,
         };
         let list = vec![
             mk_candidate("old-stopped", false, now - 60 * hour, Some(now - 50 * hour), Some(now - 30 * hour), None),
@@ -752,13 +1258,15 @@ mod tests {
             include_idle: true,
             idle_max_age_hours: 72,
             prune_images: true,
+            unused_image_max_age_hours: 72,
+            prune_build_cache: true,
         };
         let list = vec![
             // Started 5 days ago, STILL active 1 hour ago -> MUST NOT be killed!
             mk_candidate("active-long-runner", true, now - 120 * hour, Some(now - 120 * hour), None, Some(now - hour)),
             // Started 4 days ago, no output for 80 hours -> stale!
             mk_candidate("idle-abandoned", true, now - 96 * hour, Some(now - 96 * hour), None, Some(now - 80 * hour)),
-            // Stopped 2 days ago -> stale, sorted after older abandoned container? No, 80h > 48h!
+            // Stopped 2 days ago -> stale
             mk_candidate("old-stopped", false, now - 50 * hour, Some(now - 50 * hour), Some(now - 48 * hour), None),
         ];
 
@@ -809,5 +1317,111 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1024 * 1024 * 50), "50.00 MB");
         assert_eq!(format_bytes(3 * GIB), "3.00 GB");
+    }
+
+    #[test]
+    fn classifies_disk_severity_around_threshold() {
+        // Threshold 50 GiB => critical < 50 GiB, warning < 75 GiB, ok >= 75 GiB.
+        assert_eq!(classify_disk_severity(34 * GIB, 50), DiskSeverity::Critical);
+        assert_eq!(classify_disk_severity(49 * GIB, 50), DiskSeverity::Critical);
+        assert_eq!(classify_disk_severity(50 * GIB, 50), DiskSeverity::Warning);
+        assert_eq!(classify_disk_severity(74 * GIB, 50), DiskSeverity::Warning);
+        assert_eq!(classify_disk_severity(75 * GIB, 50), DiskSeverity::Ok);
+        assert_eq!(classify_disk_severity(10 * GIB, 0), DiskSeverity::Ok);
+    }
+
+    #[test]
+    fn parses_podman_storage_conf_and_machine_inspect() {
+        let conf = r#"
+[storage]
+driver = "overlay"
+graphroot = "/mnt/fast/podman-storage"
+"#;
+        assert_eq!(
+            parse_podman_graphroot_from_storage_conf(conf),
+            Some(PathBuf::from("/mnt/fast/podman-storage"))
+        );
+
+        let inspect = r#"[{
+            "Name": "podman-machine-default",
+            "ImagePath": { "Path": "D:\\Podman\\podman-machine-default.vhdx" }
+        }]"#;
+        assert_eq!(
+            parse_podman_machine_image_path(inspect),
+            Some(PathBuf::from(r"D:\Podman\podman-machine-default.vhdx"))
+        );
+    }
+
+    #[test]
+    fn parses_builder_prune_reclaimed_space() {
+        let out = "Deleted build cache objects:\nabc123\n\nTotal reclaimed space: 18.5GB\n";
+        let bytes = parse_reclaimed_bytes_from_prune_output(out).unwrap();
+        assert_eq!(bytes, (18.5 * GIB as f64).round() as u64);
+        assert_eq!(parse_human_size_bytes("0B"), Some(0));
+        assert_eq!(parse_human_size_bytes("512kB"), Some(512 * 1024));
+    }
+
+    #[test]
+    fn summarizes_system_df_reclaimable_bytes() {
+        use bollard::models::{BuildCache, ContainerSummary, ImageSummary, SystemDataUsageResponse};
+
+        let df = SystemDataUsageResponse {
+            layers_size: Some(20 * GIB as i64),
+            images: Some(vec![
+                ImageSummary {
+                    id: "in-use".into(),
+                    parent_id: String::new(),
+                    repo_tags: vec!["nemesis8:latest".into()],
+                    repo_digests: vec![],
+                    created: 0,
+                    size: 12 * GIB as i64,
+                    shared_size: 0,
+                    virtual_size: None,
+                    labels: HashMap::new(),
+                    containers: 2,
+                    manifests: None,
+                },
+                ImageSummary {
+                    id: "unused".into(),
+                    parent_id: String::new(),
+                    repo_tags: vec!["<none>:<none>".into()],
+                    repo_digests: vec![],
+                    created: 0,
+                    size: 8 * GIB as i64,
+                    shared_size: 0,
+                    virtual_size: None,
+                    labels: HashMap::new(),
+                    containers: 0,
+                    manifests: None,
+                },
+            ]),
+            containers: Some(vec![ContainerSummary {
+                size_rw: Some(500 * 1024 * 1024),
+                ..Default::default()
+            }]),
+            volumes: None,
+            build_cache: Some(vec![
+                BuildCache {
+                    in_use: Some(true),
+                    size: Some(2 * GIB as i64),
+                    ..Default::default()
+                },
+                BuildCache {
+                    in_use: Some(false),
+                    size: Some(6 * GIB as i64),
+                    ..Default::default()
+                },
+            ]),
+        };
+
+        let summary = summarize_system_df(&df);
+        assert_eq!(summary.images_count, 2);
+        assert_eq!(summary.unused_images_count, 1);
+        assert_eq!(summary.images_total_bytes, 20 * GIB);
+        assert_eq!(summary.images_reclaimable_bytes, 8 * GIB);
+        assert_eq!(summary.containers_total_bytes, 500 * 1024 * 1024);
+        assert_eq!(summary.build_cache_total_bytes, 8 * GIB);
+        assert_eq!(summary.build_cache_reclaimable_bytes, 6 * GIB);
+        assert_eq!(summary.total_reclaimable_bytes, 14 * GIB);
     }
 }

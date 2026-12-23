@@ -353,10 +353,18 @@ pub enum Command {
         /// Idle threshold in hours for running containers (default: 72)
         #[arg(long, value_name = "HOURS")]
         idle_hours: Option<u64>,
-
-        /// Skip pruning dangling untagged Docker images
+        /// Skip pruning dangling/unused container images
         #[arg(long)]
         no_images: bool,
+
+        /// Prune unused tagged images older than this many hours during low-disk
+        /// or --include-idle cleanup (0 = dangling only; default: 72)
+        #[arg(long, value_name = "HOURS")]
+        unused_image_hours: Option<u64>,
+
+        /// Skip pruning unused container build cache
+        #[arg(long)]
+        no_build_cache: bool,
 
         /// Machine-readable JSON report
         #[arg(long)]

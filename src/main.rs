@@ -1216,6 +1216,8 @@ async fn main() -> Result<()> {
             include_idle,
             idle_hours,
             no_images,
+            unused_image_hours,
+            no_build_cache,
             json,
         } => {
             let mut opts = nemesis8::cleanup::CleanupOptions::from_config(&config.cleanup);
@@ -1234,72 +1236,18 @@ async fn main() -> Result<()> {
             if no_images {
                 opts.prune_images = false;
             }
+            if let Some(h) = unused_image_hours {
+                opts.unused_image_max_age_hours = h;
+            }
+            if no_build_cache {
+                opts.prune_build_cache = false;
+            }
 
             let report = nemesis8::cleanup::run_cleanup(&docker, &opts).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
-            } else if !report.triggered {
-                if let Some(ref d) = report.disk {
-                    println!(
-                        "Disk space OK: {} has {:.1} GB free (>= {} GB threshold). Nothing to clean.",
-                        d.label,
-                        d.free_gb(),
-                        report.min_free_gb
-                    );
-                } else {
-                    println!("Cleanup not triggered.");
-                }
             } else {
-                if let Some(ref d) = report.disk {
-                    println!(
-                        "Monitored drive: {} — {:.1} GB free (threshold {} GB)",
-                        d.label,
-                        d.free_gb(),
-                        report.min_free_gb
-                    );
-                }
-                if report.containers.is_empty() {
-                    println!(
-                        "No stale nemesis8 containers matched ({} recent/active container(s) kept).",
-                        report.skipped_recent
-                    );
-                } else {
-                    let verb = if report.dry_run { "Would remove" } else { "Removed" };
-                    println!("{:<28} {:<10} {:<8} {}", "CONTAINER", "STATE", "AGE", "RESULT");
-                    println!("{}", "-".repeat(72));
-                    for c in &report.containers {
-                        let state = if c.was_running { "idle-up" } else { "stopped" };
-                        let age = format!("{}h", c.age_hours);
-                        let result = if report.dry_run {
-                            "dry-run (session kept for n8 resume)".to_string()
-                        } else if c.removed {
-                            "removed (resumable via n8 resume)".to_string()
-                        } else {
-                            format!("failed: {}", c.error.as_deref().unwrap_or("unknown"))
-                        };
-                        println!("{:<28} {:<10} {:<8} {}", c.name, state, age, result);
-                    }
-                    println!(
-                        "\n{verb} {}/{} stale container(s); {} recent/active kept.",
-                        if report.dry_run {
-                            report.containers.len()
-                        } else {
-                            report.removed_count()
-                        },
-                        report.containers.len(),
-                        report.skipped_recent,
-                    );
-                }
-                if !report.dry_run && opts.prune_images {
-                    println!(
-                        "Dangling images pruned: {} ({} reclaimed).",
-                        report.images_deleted,
-                        nemesis8::cleanup::format_bytes(report.space_reclaimed_bytes),
-                    );
-                }
-                if let Some(ref after) = report.disk_after {
-                    println!("Free space now on {}: {:.1} GB", after.label, after.free_gb());
-                }
+                print_cleanup_report(&report, &opts);
             }
         }
 
@@ -4292,9 +4240,25 @@ async fn run_home(
             }
         });
     }
-    drop(remote_tx);
+    // Live container-runtime disk telemetry (Docker WSL2 / Podman / native Linux
+    // Docker + ~/.nemesis8 + runtime `df` reclaimable space): probed off-thread
+    // immediately and refreshed every 15s so the TUI stays non-blocking.
+    let (disk_tx, disk_rx) = std::sync::mpsc::channel::<nemesis8::cleanup::DiskTelemetry>();
+    {
+        let docker_bg = docker.clone();
+        tokio::spawn(async move {
+            loop {
+                let snap = nemesis8::cleanup::probe_disk_telemetry(&docker_bg).await;
+                if disk_tx.send(snap).is_err() {
+                    break; // control room exited
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            }
+        });
+    }
     // Writes stay in the directory you're in (plan §2).
     let config_path = workspace.join(".nemesis8.toml");
+    let cleanup_config = nemesis8::config::Config::load_cleanup_config(Some(workspace));
     let ctx = nemesis8::controlroom::Ctx {
         runtime: docker.runtime_binary.clone(),
         tools: config.mcp_tools.clone(),
@@ -4306,6 +4270,8 @@ async fn run_home(
         gateway_port,
         remotes,
         remote_updates: Some(remote_rx),
+        disk_updates: Some(disk_rx),
+        cleanup_config,
     };
     match nemesis8::controlroom::run(running, sessions, providers, &config.provider.0, model, danger, ctx)? {
         None => {
@@ -4404,6 +4370,24 @@ async fn run_home(
             home.status().context("returning to the home screen")?;
             Ok(())
         }
+        Some(Outcome::Cleanup(opts)) => {
+            println!("[nemesis8] running storage cleanup (sessions in ~/.nemesis8/home are preserved)...");
+            match nemesis8::cleanup::run_cleanup(&docker, &opts).await {
+                Ok(report) => print_cleanup_report(&report, &opts),
+                Err(e) => eprintln!("[nemesis8] cleanup failed: {e}"),
+            }
+            drop(docker);
+            let exe = std::env::current_exe().context("locating n8 binary")?;
+            let mut home = std::process::Command::new(&exe);
+            if danger {
+                home.arg("--danger");
+            }
+            if privileged {
+                home.arg("--privileged");
+            }
+            home.status().context("returning to the home screen")?;
+            Ok(())
+        }
         Some(Outcome::Troubleshoot(mode)) => {
             // TUI has exited, so the terminal is free for the script's own y/N
             // confirmation (which defaults to no). Write the embedded script to
@@ -4443,6 +4427,82 @@ fn command_wants_gateway(command: &Command) -> bool {
             | Command::Resume { .. }
             | Command::Home
     )
+}
+
+fn print_cleanup_report(
+    report: &nemesis8::cleanup::CleanupReport,
+    opts: &nemesis8::cleanup::CleanupOptions,
+) {
+    if !report.triggered {
+        if let Some(ref d) = report.disk {
+            println!(
+                "Disk space OK: {} has {:.1} GB free (>= {} GB threshold). Nothing to clean.",
+                d.label,
+                d.free_gb(),
+                report.min_free_gb
+            );
+        } else {
+            println!("Cleanup not triggered.");
+        }
+        return;
+    }
+
+    if let Some(ref d) = report.disk {
+        println!(
+            "Monitored drive: {} — {:.1} GB free (threshold {} GB)",
+            d.label,
+            d.free_gb(),
+            report.min_free_gb
+        );
+    }
+    if report.containers.is_empty() {
+        println!(
+            "No stale nemesis8 containers matched ({} recent/active container(s) kept).",
+            report.skipped_recent
+        );
+    } else {
+        let verb = if report.dry_run { "Would remove" } else { "Removed" };
+        println!("{:<28} {:<10} {:<8} {}", "CONTAINER", "STATE", "AGE", "RESULT");
+        println!("{}", "-".repeat(72));
+        for c in &report.containers {
+            let state = if c.was_running { "idle-up" } else { "stopped" };
+            let age = format!("{}h", c.age_hours);
+            let result = if report.dry_run {
+                "dry-run (session kept for n8 resume)".to_string()
+            } else if c.removed {
+                "removed (resumable via n8 resume)".to_string()
+            } else {
+                format!("failed: {}", c.error.as_deref().unwrap_or("unknown"))
+            };
+            println!("{:<28} {:<10} {:<8} {}", c.name, state, age, result);
+        }
+        println!(
+            "\n{verb} {}/{} stale container(s); {} recent/active kept.",
+            if report.dry_run {
+                report.containers.len()
+            } else {
+                report.removed_count()
+            },
+            report.containers.len(),
+            report.skipped_recent,
+        );
+    }
+    if !report.dry_run && opts.prune_images {
+        println!(
+            "Images pruned: {} ({} reclaimed).",
+            report.images_deleted,
+            nemesis8::cleanup::format_bytes(report.space_reclaimed_bytes),
+        );
+    }
+    if !report.dry_run && opts.prune_build_cache {
+        println!(
+            "Build cache reclaimed: {}.",
+            nemesis8::cleanup::format_bytes(report.build_cache_reclaimed_bytes),
+        );
+    }
+    if let Some(ref after) = report.disk_after {
+        println!("Free space now on {}: {:.1} GB", after.label, after.free_gb());
+    }
 }
 
 fn ensure_gateway_for_agent_run(config: &Config, port: u16) -> Result<()> {
