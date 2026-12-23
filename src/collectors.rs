@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 // ── metrics ──────────────────────────────────────────────────────────────────
 
@@ -249,6 +250,19 @@ fn parse_first_u64(s: &str) -> u64 {
 
 // ── log tailer ───────────────────────────────────────────────────────────────
 
+/// How often `LogTailer` re-walks the workspace to discover newly-created
+/// `*.log` files. Walking `/workspace` over a WSL2 9P bind mount every 3 s
+/// across many containers floods the Plan 9 bridge with `getdents`/`statx`
+/// RPCs, so discovery runs on a slower cadence while already-known log files
+/// are still tailed on every poll (and newly-created `.log` files can be
+/// registered immediately via [`LogTailer::note_log_file`]).
+const LOG_DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
+/// Maximum directory depth descended by `discover_logs` below the root.
+const MAX_WALK_DEPTH: usize = 6;
+/// Hard cap on directories visited in a single discovery walk so a huge
+/// unpruned tree cannot stall the 9P bridge.
+const MAX_DIRS_PER_WALK: usize = 256;
+
 /// Splunk-style log ingest: discovers `*.log` files under a root and emits each
 /// newly-appended line. Tracks a byte offset per file; on truncation/rotation
 /// (file smaller than the saved offset) it re-reads from the start.
@@ -260,6 +274,11 @@ pub struct LogTailer {
     /// Files that turned out to be binary wearing a .log extension — tailed
     /// once, produced soup, never read again (one notice line is emitted).
     binary_blacklist: std::collections::HashSet<PathBuf>,
+    /// Cached list of discovered `*.log` files, refreshed every
+    /// `discovery_interval`.
+    discovered: Vec<PathBuf>,
+    last_discovery: Option<Instant>,
+    discovery_interval: Duration,
 }
 
 impl LogTailer {
@@ -270,14 +289,37 @@ impl LogTailer {
             max_files: 128,
             max_line_bytes: 16 * 1024,
             binary_blacklist: std::collections::HashSet::new(),
+            discovered: Vec::new(),
+            last_discovery: None,
+            discovery_interval: LOG_DISCOVERY_INTERVAL,
+        }
+    }
+
+    /// Register a newly-observed `*.log` file (e.g. from the fs watcher) so it
+    /// is tailed on the very next poll without waiting for the periodic walk.
+    pub fn note_log_file(&mut self, path: PathBuf) {
+        if path.extension().is_some_and(|x| x == "log")
+            && self.discovered.len() < self.max_files
+            && !self.discovered.contains(&path)
+        {
+            self.discovered.push(path);
         }
     }
 
     /// Poll once: `(path, line)` for every line appended since the last poll,
     /// across all `*.log` files under the root.
     pub fn poll(&mut self) -> Vec<(String, String)> {
+        let should_discover = self
+            .last_discovery
+            .map_or(true, |last| last.elapsed() >= self.discovery_interval);
+        if should_discover {
+            self.discovered = discover_logs(&self.root, self.max_files);
+            self.last_discovery = Some(Instant::now());
+        }
+
         let mut out = Vec::new();
-        for f in discover_logs(&self.root, self.max_files) {
+        let files = self.discovered.clone();
+        for f in files {
             if self.binary_blacklist.contains(&f) {
                 continue;
             }
@@ -347,25 +389,34 @@ fn truncate_chars(s: &str, max: usize) -> &str {
 
 fn discover_logs(root: &Path, max: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if out.len() >= max {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut dirs_visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if out.len() >= max || dirs_visited >= MAX_DIRS_PER_WALK {
             break;
         }
+        dirs_visited += 1;
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                // Don't descend into build/cache/VCS trees: they hold huge
-                // machine logs (a LevelDB/SQLite WAL is `cache/000003.log`)
-                // and walking them over the 9P workspace mount is real I/O
-                // every 3 s.
-                if is_pruned_dir(&e.file_name().to_string_lossy()) {
-                    continue;
+            let name = e.file_name();
+            let name_str = name.to_string_lossy();
+            let is_log = Path::new(name.as_os_str())
+                .extension()
+                .is_some_and(|x| x == "log");
+            // Check the directory name BEFORE calling `file_type()` / `stat`:
+            // on a WSL2 9P mount every `stat` is a synchronous Plan 9 RPC.
+            if !is_log && is_pruned_dir(&name_str) {
+                continue;
+            }
+            // Use `file_type()` (d_type when available, never follows symlinks)
+            // instead of `p.is_dir()` which always issues a `stat` RPC.
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < MAX_WALK_DEPTH && !is_pruned_dir(&name_str) {
+                    stack.push((e.path(), depth + 1));
                 }
-                stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "log") {
-                out.push(p);
+            } else if ft.is_file() && is_log {
+                out.push(e.path());
                 if out.len() >= max {
                     break;
                 }
@@ -375,21 +426,36 @@ fn discover_logs(root: &Path, max: usize) -> Vec<PathBuf> {
     out
 }
 
-/// Directories the log walker never enters: hidden ones (`.git`, `.cache`,
-/// `.venv`, `.hermes`, …) and the usual build / dependency / cache trees.
-fn is_pruned_dir(name: &str) -> bool {
+/// Directories the log walker and filesystem watcher never enter: hidden ones
+/// (`.git`, `.cache`, `.venv`, `.hermes`, …), Cargo/build outputs including
+/// suffixed target dirs (`target`, `target-linux`, `target-win`, …), and
+/// high-cardinality index/cache/shard trees (`lume-ti`, `crawl_cache`, etc.).
+pub fn is_pruned_dir(name: &str) -> bool {
     name.starts_with('.')
+        || name.starts_with("target-")
         || matches!(
             name,
             "node_modules"
                 | "target"
                 | "cache"
+                | "crawl_cache"
                 | "dist"
                 | "build"
+                | "out"
                 | "__pycache__"
                 | "venv"
+                | "virtualenv"
                 | "vendor"
                 | "tmp"
+                | "temp"
+                | "lume-ti"
+                | "lume_index"
+                | "shards"
+                | "incremental"
+                | "deps"
+                | "coverage"
+                | "DerivedData"
+                | "Pods"
         )
 }
 
@@ -469,7 +535,19 @@ Inter-|   Receive                    |  Transmit
     #[test]
     fn log_tailer_skips_cache_build_and_hidden_dirs() {
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["cache", "node_modules", "target", ".git", "dist", "src"] {
+        for sub in [
+            "cache",
+            "crawl_cache",
+            "node_modules",
+            "target",
+            "target-linux",
+            "target-win",
+            "lume-ti",
+            "shards",
+            ".git",
+            "dist",
+            "src",
+        ] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
             std::fs::write(dir.path().join(sub).join("x.log"), "").unwrap();
         }
@@ -480,7 +558,46 @@ Inter-|   Receive                    |  Transmit
             .collect();
         assert_eq!(names, vec!["src"], "only non-pruned dirs are walked: {names:?}");
         assert!(is_pruned_dir(".hermes"));
+        assert!(is_pruned_dir("target-linux"));
+        assert!(is_pruned_dir("lume-ti"));
         assert!(!is_pruned_dir("logs"));
+    }
+
+    #[test]
+    fn log_tailer_note_log_file_picks_up_new_log_between_walks() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = LogTailer::new(dir.path());
+        // Initial walk sees no files and arms the 30 s discovery cache.
+        assert!(t.poll().is_empty());
+
+        let new_log = dir.path().join("late.log");
+        std::fs::write(&new_log, "").unwrap();
+        t.note_log_file(new_log.clone());
+        // First sight starts at EOF.
+        assert!(t.poll().is_empty());
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&new_log).unwrap();
+        writeln!(f, "hello from late log").unwrap();
+        let lines = t.poll();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].1.contains("hello from late log"));
+    }
+
+    #[test]
+    fn discover_logs_respects_max_walk_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cur = dir.path().to_path_buf();
+        for i in 0..=(MAX_WALK_DEPTH + 2) {
+            cur = cur.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join("too_deep.log"), "").unwrap();
+        let shallow = dir.path().join("d0").join("d1").join("ok.log");
+        std::fs::write(&shallow, "").unwrap();
+
+        let found = discover_logs(dir.path(), 128);
+        assert_eq!(found, vec![shallow]);
     }
 
     #[test]
