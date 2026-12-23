@@ -325,6 +325,44 @@ pub enum Command {
     /// List running nemesis8 containers
     Ps,
 
+    /// Clean up old/stale nemesis8 containers (and dangling images) to reclaim
+    /// disk space. Session history in ~/.nemesis8/home is preserved, so any
+    /// removed container's session can be resumed via `n8 resume`.
+    Cleanup {
+        /// Preview what would be removed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Only clean up if free disk space is below --min-free-gb
+        #[arg(long)]
+        if_low: bool,
+
+        /// Low-disk threshold in GiB (used with --if-low; default from config, 50 GiB)
+        #[arg(long, value_name = "GB")]
+        min_free_gb: Option<u64>,
+
+        /// Remove stopped nemesis8 containers older than this many hours (default: 24)
+        #[arg(long, value_name = "HOURS")]
+        older_than: Option<u64>,
+
+        /// Also stop and remove running containers idle for --idle-hours
+        /// (no output & started older than threshold; always enabled with --if-low)
+        #[arg(long)]
+        include_idle: bool,
+
+        /// Idle threshold in hours for running containers (default: 72)
+        #[arg(long, value_name = "HOURS")]
+        idle_hours: Option<u64>,
+
+        /// Skip pruning dangling untagged Docker images
+        #[arg(long)]
+        no_images: bool,
+
+        /// Machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
+
     /// View and manage the gateway's scheduler (cron for agents). Bare
     /// `n8 schedules` lists; subcommands create / rm / enable / disable.
     /// Runs against the local gateway, or a `--remote` one.

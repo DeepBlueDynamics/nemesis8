@@ -205,6 +205,76 @@ pub struct Config {
     /// `../charon/spec/07-consumer-nemesis8.md`. Absent/disabled = no change.
     #[serde(default)]
     pub charon: Option<CharonConfig>,
+
+    /// Automatic low-disk cleanup of stale `nemesis8` containers and dangling
+    /// images (`[cleanup]`). Sessions in `~/.nemesis8/home` are preserved and
+    /// remain resumable via `n8 resume`.
+    #[serde(default)]
+    pub cleanup: CleanupConfig,
+}
+
+/// `[cleanup]` block — controls automatic low-space cleanup and defaults for
+/// `n8 cleanup`.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct CleanupConfig {
+    /// Automatically clean stale `nemesis8` containers + dangling images when
+    /// free space on the Docker or data-home drive drops below `min_free_gb`.
+    /// Default: true.
+    #[serde(default = "default_cleanup_auto")]
+    pub auto: bool,
+
+    /// Free disk space threshold in GiB below which automatic cleanup triggers.
+    /// Default: 50 GiB.
+    #[serde(default = "default_cleanup_min_free_gb")]
+    pub min_free_gb: u64,
+
+    /// Remove stopped `nemesis8` containers older than this many hours.
+    /// Default: 24 hours.
+    #[serde(default = "default_cleanup_stopped_max_age_hours")]
+    pub stopped_max_age_hours: u64,
+
+    /// Remove running `nemesis8` containers whose start time AND last log
+    /// output are older than this many hours when low-space cleanup (or
+    /// `n8 cleanup --include-idle`) runs. Default: 72 hours (3 days).
+    #[serde(default = "default_cleanup_idle_max_age_hours")]
+    pub idle_max_age_hours: u64,
+
+    /// Prune dangling untagged Docker images after removing stale containers.
+    /// Default: true.
+    #[serde(default = "default_cleanup_prune_images")]
+    pub prune_images: bool,
+}
+
+fn default_cleanup_auto() -> bool {
+    true
+}
+
+fn default_cleanup_min_free_gb() -> u64 {
+    50
+}
+
+fn default_cleanup_stopped_max_age_hours() -> u64 {
+    24
+}
+
+fn default_cleanup_idle_max_age_hours() -> u64 {
+    72
+}
+
+fn default_cleanup_prune_images() -> bool {
+    true
+}
+
+impl Default for CleanupConfig {
+    fn default() -> Self {
+        Self {
+            auto: default_cleanup_auto(),
+            min_free_gb: default_cleanup_min_free_gb(),
+            stopped_max_age_hours: default_cleanup_stopped_max_age_hours(),
+            idle_max_age_hours: default_cleanup_idle_max_age_hours(),
+            prune_images: default_cleanup_prune_images(),
+        }
+    }
 }
 
 /// `[charon]` block — the consumer-proxy sidecar. Spawned per session on a
@@ -524,6 +594,7 @@ impl Default for Config {
             integrations: Integrations::default(),
             control_plane: None,
             charon: None,
+            cleanup: CleanupConfig::default(),
             glint: false,
             lume: true,
         }

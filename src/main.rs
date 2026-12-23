@@ -564,6 +564,9 @@ async fn main() -> Result<()> {
     match command {
         Command::Build { json_progress, lume: _, no_lume, gpu: build_gpu, providers: providers_flag, from_source, no_cache, update_providers, pull, ffmpeg, native, rust, glint } => {
             use std::io::IsTerminal;
+            if let Err(e) = nemesis8::cleanup::maybe_auto_cleanup(&docker, &config.cleanup).await {
+                eprintln!("[nemesis8] low-space cleanup warning: {e}");
+            }
             // Build defaults are REMEMBERED prefs (Config::load_build_prefs:
             // global ~/.nemesis8/config.toml first, workspace as the first-run
             // seed). The interactive path edits them in the CLI picker and
@@ -629,6 +632,9 @@ async fn main() -> Result<()> {
 
         Command::Run { prompt } => {
             validate_host_launch_model(&config, cli.model.as_deref())?;
+            if let Err(e) = nemesis8::cleanup::maybe_auto_cleanup(&docker, &config.cleanup).await {
+                eprintln!("[nemesis8] low-space cleanup warning: {e}");
+            }
             ensure_image(&docker, &config).await?;
             let ws = workspace.to_string_lossy();
             docker
@@ -646,6 +652,9 @@ async fn main() -> Result<()> {
 
         Command::Interactive => {
             validate_host_launch_model(&config, cli.model.as_deref())?;
+            if let Err(e) = nemesis8::cleanup::maybe_auto_cleanup(&docker, &config.cleanup).await {
+                eprintln!("[nemesis8] low-space cleanup warning: {e}");
+            }
             ensure_image(&docker, &config).await?;
             // Pre-flight: provider-declared host auth check (TOML
             // [provider.login.preflight]) — fail with the provider's hint here
@@ -1199,6 +1208,101 @@ async fn main() -> Result<()> {
             }
         }
 
+        Command::Cleanup {
+            dry_run,
+            if_low,
+            min_free_gb,
+            older_than,
+            include_idle,
+            idle_hours,
+            no_images,
+            json,
+        } => {
+            let mut opts = nemesis8::cleanup::CleanupOptions::from_config(&config.cleanup);
+            opts.dry_run = dry_run;
+            opts.if_low = if_low;
+            if let Some(gb) = min_free_gb {
+                opts.min_free_gb = gb;
+            }
+            if let Some(h) = older_than {
+                opts.stopped_max_age_hours = h;
+            }
+            opts.include_idle = include_idle || if_low;
+            if let Some(h) = idle_hours {
+                opts.idle_max_age_hours = h;
+            }
+            if no_images {
+                opts.prune_images = false;
+            }
+
+            let report = nemesis8::cleanup::run_cleanup(&docker, &opts).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if !report.triggered {
+                if let Some(ref d) = report.disk {
+                    println!(
+                        "Disk space OK: {} has {:.1} GB free (>= {} GB threshold). Nothing to clean.",
+                        d.label,
+                        d.free_gb(),
+                        report.min_free_gb
+                    );
+                } else {
+                    println!("Cleanup not triggered.");
+                }
+            } else {
+                if let Some(ref d) = report.disk {
+                    println!(
+                        "Monitored drive: {} — {:.1} GB free (threshold {} GB)",
+                        d.label,
+                        d.free_gb(),
+                        report.min_free_gb
+                    );
+                }
+                if report.containers.is_empty() {
+                    println!(
+                        "No stale nemesis8 containers matched ({} recent/active container(s) kept).",
+                        report.skipped_recent
+                    );
+                } else {
+                    let verb = if report.dry_run { "Would remove" } else { "Removed" };
+                    println!("{:<28} {:<10} {:<8} {}", "CONTAINER", "STATE", "AGE", "RESULT");
+                    println!("{}", "-".repeat(72));
+                    for c in &report.containers {
+                        let state = if c.was_running { "idle-up" } else { "stopped" };
+                        let age = format!("{}h", c.age_hours);
+                        let result = if report.dry_run {
+                            "dry-run (session kept for n8 resume)".to_string()
+                        } else if c.removed {
+                            "removed (resumable via n8 resume)".to_string()
+                        } else {
+                            format!("failed: {}", c.error.as_deref().unwrap_or("unknown"))
+                        };
+                        println!("{:<28} {:<10} {:<8} {}", c.name, state, age, result);
+                    }
+                    println!(
+                        "\n{verb} {}/{} stale container(s); {} recent/active kept.",
+                        if report.dry_run {
+                            report.containers.len()
+                        } else {
+                            report.removed_count()
+                        },
+                        report.containers.len(),
+                        report.skipped_recent,
+                    );
+                }
+                if !report.dry_run && opts.prune_images {
+                    println!(
+                        "Dangling images pruned: {} ({} reclaimed).",
+                        report.images_deleted,
+                        nemesis8::cleanup::format_bytes(report.space_reclaimed_bytes),
+                    );
+                }
+                if let Some(ref after) = report.disk_after {
+                    println!("Free space now on {}: {:.1} GB", after.label, after.free_gb());
+                }
+            }
+        }
+
         Command::Services { action } => {
             handle_services(action, &docker).await?;
         }
@@ -1207,7 +1311,11 @@ async fn main() -> Result<()> {
             handle_capsule(action, &docker).await?;
         }
 
-        Command::Resume { id } => match id {
+        Command::Resume { id } => {
+            if let Err(e) = nemesis8::cleanup::maybe_auto_cleanup(&docker, &config.cleanup).await {
+                eprintln!("[nemesis8] low-space cleanup warning: {e}");
+            }
+            match id {
             // `n8 resume last` — straight into the newest session, no UI.
             // (Provider comes back via session auto-detect; the model comes
             // back from the provider's own session state.)
@@ -1256,6 +1364,7 @@ async fn main() -> Result<()> {
                     cli.danger, cli.privileged, cli.model.as_deref(), &workspace,
                 )
                 .await?;
+            }
             }
         },
 
