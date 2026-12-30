@@ -844,11 +844,21 @@ pub fn run(
 
             // Filtered index lists for the active tab.
             let run_idx = filter_running(&running, &st.query);
-            // Sessions are grouped by workspace: sort the filtered indices and
-            // build the header+session layout. sess_idx stays the thing sel[1]
+            // Default browse mode pins the current working directory's workspace
+            // (if it has saved sessions) to the top, followed by "intelligent
+            // last agents" (recent-first with 1-hour workspace clumping so
+            // separators don't repeat); hitting `/` or holding a search query
+            // flips to alphabetical workspace order. sess_idx stays what sel[1]
             // indexes; sess_vis is the visual layout; sess_click_map lets
-            // on_mouse translate a click past the header rows.
-            let (sess_idx, sess_vis) = group_sessions(&sessions, filter_sessions(&sessions, &st.query));
+            // on_mouse translate a click past header rows.
+            let session_order = session_order_for(st.filtering, &st.query);
+            let current_ws = current_workspace_key(&st.cwd_config);
+            let (sess_idx, sess_vis) = group_sessions(
+                &sessions,
+                filter_sessions(&sessions, &st.query),
+                session_order,
+                current_ws.as_deref(),
+            );
             st.sess_click_map = sess_vis
                 .iter()
                 .map(|v| match v {
@@ -942,7 +952,16 @@ pub fn run(
                 if st.tab == 0 {
                     draw_running(f, table_r, &running, &run_idx, &mut st.tstate[0], show_hosts);
                 } else {
-                    draw_sessions(f, table_r, &sessions, &sess_idx, &sess_vis, &mut st.tstate[1], show_hosts);
+                    draw_sessions(
+                        f,
+                        table_r,
+                        &sessions,
+                        &sess_idx,
+                        &sess_vis,
+                        &mut st.tstate[1],
+                        show_hosts,
+                        session_order,
+                    );
                 }
                 draw_status(f, status_r, &st);
                 draw_gateways(f, gw_r, &st);
@@ -1467,34 +1486,168 @@ fn draw_running(
 }
 
 /// A visual row in the grouped Sessions table: a workspace header (not
-/// selectable) or a session at position `k` in the workspace-sorted sess_idx.
+/// selectable) or a session at position `k` in the grouped `sess_idx`.
+#[derive(Debug, PartialEq, Eq)]
 enum SessVis {
     Header(String),
     Session(usize),
 }
 
-/// Workspace-sort the filtered session indices and lay them out as header +
-/// session rows. Returns the sorted sess_idx (so `sel[1]` still indexes it) and
-/// the visual layout. The unknown-workspace bucket ("—") sinks to the end;
-/// within a workspace the incoming order (recent-first) is preserved (stable
-/// sort).
-fn group_sessions(sessions: &[SessionInfo], sess_idx: Vec<usize>) -> (Vec<usize>, Vec<SessVis>) {
+/// How the Sessions tab orders workspace groups:
+/// - `RecentClumped` ("intelligent last agents", default): newest session at
+///   the top under its workspace header, clumping other sessions in the same
+///   workspace within [`SESSION_CLUMP_WINDOW_SECS`] (1 hour) so consecutive
+///   work bursts don't repeat the separator header.
+/// - `Alphabetical` (when `/` search is open or a filter query is active):
+///   workspaces sorted A–Z with unknown (`"—"`) at the end, newest-first inside
+///   each workspace.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SessionOrder {
+    RecentClumped,
+    Alphabetical,
+}
+
+/// Time window (1 hour) for clumping same-workspace sessions together under a
+/// single separator header in `SessionOrder::RecentClumped` mode.
+const SESSION_CLUMP_WINDOW_SECS: i64 = 3600;
+
+fn session_order_for(filtering: bool, query: &str) -> SessionOrder {
+    if filtering || !query.is_empty() {
+        SessionOrder::Alphabetical
+    } else {
+        SessionOrder::RecentClumped
+    }
+}
+
+fn session_ts(s: &SessionInfo) -> Option<i64> {
+    s.modified
+        .as_deref()
+        .or(s.created.as_deref())
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|dt| dt.timestamp())
+}
+
+/// Display-normalized `/workspace/<name>` for the host directory `n8` was
+/// launched from (`cwd_config` is `<workspace>/.nemesis8.toml`). Returns
+/// `None` when the parent directory has no usable basename (maps to `"—"`).
+fn current_workspace_key(cwd_config: &Path) -> Option<String> {
+    let raw = cwd_config.to_str()?.trim();
+    let dir = raw
+        .rsplit_once(['/', '\\'])
+        .map(|(parent, _)| parent)
+        .filter(|p| !p.is_empty())?;
+    let disp = crate::session::display_workspace(Some(dir));
+    (disp != "—").then_some(disp)
+}
+
+/// Group the filtered session indices and lay them out as workspace header +
+/// session rows according to `order`. In `SessionOrder::RecentClumped` mode,
+/// if `current_ws` has any local saved sessions, those sessions are pinned
+/// newest-first at the top under one workspace header before the remaining
+/// recent-clumped workspaces. If `current_ws` has no saved sessions, no empty
+/// header is emitted. `SessionOrder::Alphabetical` (`/` search) keeps pure A–Z
+/// order as-is.
+fn group_sessions(
+    sessions: &[SessionInfo],
+    sess_idx: Vec<usize>,
+    order: SessionOrder,
+    current_ws: Option<&str>,
+) -> (Vec<usize>, Vec<SessVis>) {
     let key = |i: usize| crate::session::display_workspace(sessions[i].workspace.as_deref());
-    let mut sorted = sess_idx;
-    sorted.sort_by(|&a, &b| {
-        let (ka, kb) = (key(a), key(b));
-        match (ka.as_str(), kb.as_str()) {
-            ("—", "—") => std::cmp::Ordering::Equal,
-            ("—", _) => std::cmp::Ordering::Greater,
-            (_, "—") => std::cmp::Ordering::Less,
-            _ => ka.cmp(&kb),
+    let sorted = match order {
+        SessionOrder::Alphabetical => {
+            let mut sorted = sess_idx;
+            sorted.sort_by(|&a, &b| {
+                let (ka, kb) = (key(a), key(b));
+                match (ka.as_str(), kb.as_str()) {
+                    ("—", "—") => std::cmp::Ordering::Equal,
+                    ("—", _) => std::cmp::Ordering::Greater,
+                    (_, "—") => std::cmp::Ordering::Less,
+                    _ => ka.cmp(&kb),
+                }
+            });
+            sorted
         }
-    });
+        SessionOrder::RecentClumped => {
+            let pin_ws = current_ws.filter(|ws| !ws.is_empty() && *ws != "—");
+            let mut pinned = Vec::new();
+            let mut ordered = Vec::with_capacity(sess_idx.len());
+            for i in sess_idx {
+                if let Some(ws) = pin_ws {
+                    if sessions[i].host.is_none() && key(i).eq_ignore_ascii_case(ws) {
+                        pinned.push(i);
+                        continue;
+                    }
+                }
+                ordered.push(i);
+            }
+            pinned.sort_by(|&a, &b| session_ts(&sessions[b]).cmp(&session_ts(&sessions[a])));
+
+            // Keep local sessions before remote hosts (matching filter_sessions),
+            // and sort newest-first within each host bucket so clumping always
+            // anchors on the most recent activity.
+            ordered.sort_by(|&a, &b| {
+                let ha = sessions[a].host.as_deref().unwrap_or("");
+                let hb = sessions[b].host.as_deref().unwrap_or("");
+                ha.cmp(hb).then_with(|| session_ts(&sessions[b]).cmp(&session_ts(&sessions[a])))
+            });
+
+            let mut used = vec![false; ordered.len()];
+            let mut clumped = Vec::with_capacity(pinned.len() + ordered.len());
+            clumped.extend(pinned);
+            for pos in 0..ordered.len() {
+                if used[pos] {
+                    continue;
+                }
+                used[pos] = true;
+                let head = ordered[pos];
+                let head_host = sessions[head].host.as_deref();
+                let head_ws = key(head);
+                let anchor_ts = session_ts(&sessions[head]);
+                clumped.push(head);
+
+                // Pull in other sessions for the same (host, workspace) within
+                // the 1-hour recency window of the clump's newest session so
+                // recent bursts stay under one separator header without pulling
+                // much older history ahead of more recent workspaces.
+                for j in (pos + 1)..ordered.len() {
+                    if used[j] {
+                        continue;
+                    }
+                    let cand = ordered[j];
+                    if sessions[cand].host.as_deref() != head_host {
+                        break;
+                    }
+                    match (anchor_ts, session_ts(&sessions[cand])) {
+                        (Some(a), Some(b)) => {
+                            if a.saturating_sub(b) > SESSION_CLUMP_WINDOW_SECS {
+                                break;
+                            }
+                            if key(cand).eq_ignore_ascii_case(&head_ws) {
+                                used[j] = true;
+                                clumped.push(cand);
+                            }
+                        }
+                        _ => {
+                            if key(cand).eq_ignore_ascii_case(&head_ws) {
+                                used[j] = true;
+                                clumped.push(cand);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            clumped
+        }
+    };
+
     let mut vis = Vec::with_capacity(sorted.len() + 8);
     let mut cur: Option<String> = None;
     for (k, &i) in sorted.iter().enumerate() {
         let ws = key(i);
-        if cur.as_deref() != Some(ws.as_str()) {
+        if !cur.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&ws)) {
             vis.push(SessVis::Header(ws.clone()));
             cur = Some(ws);
         }
@@ -1502,7 +1655,6 @@ fn group_sessions(sessions: &[SessionInfo], sess_idx: Vec<usize>) -> (Vec<usize>
     }
     (sorted, vis)
 }
-
 fn draw_sessions(
     f: &mut ratatui::Frame,
     r: Rect,
@@ -1511,6 +1663,7 @@ fn draw_sessions(
     vis: &[SessVis],
     state: &mut TableState,
     show_host: bool,
+    order: SessionOrder,
 ) {
     // Workspace lives in the group headers now, not in a per-row column; the id
     // is shortened to its first 8 chars (the header carries the context).
@@ -1565,10 +1718,17 @@ fn draw_sessions(
     if let Some(k) = state.selected() {
         state.select(vis.iter().position(|v| matches!(v, SessVis::Session(kk) if *kk == k)));
     }
-    let title = if show_host {
-        "Sessions — ⏎ resume (Ctrl+⏎/. = here; a remote session resumes on its host)"
-    } else {
-        "Sessions — ⏎ resume (Ctrl+⏎/. = here)"
+    let title = match (order, show_host) {
+        (SessionOrder::RecentClumped, true) => {
+            "Sessions (recent) — ⏎ resume (Ctrl+⏎/. = here; / = A-Z; remote resumes on host)"
+        }
+        (SessionOrder::RecentClumped, false) => {
+            "Sessions (recent) — ⏎ resume (Ctrl+⏎/. = here; / = A-Z)"
+        }
+        (SessionOrder::Alphabetical, true) => {
+            "Sessions (A-Z) — ⏎ resume (Ctrl+⏎/. = here; a remote session resumes on its host)"
+        }
+        (SessionOrder::Alphabetical, false) => "Sessions (A-Z) — ⏎ resume (Ctrl+⏎/. = here)",
     };
     render_table(f, r, header, rows, vis.len(), widths, state, title);
 }
@@ -5309,9 +5469,12 @@ fn on_key(
         KeyCode::Char('b') => open_build_modal(st),
         KeyCode::Char('s') => open_storage_modal(st),
         KeyCode::Char('e') => return Some(Flow::Return(Some(Outcome::LogPane))),
-        KeyCode::Char('/') => st.filtering = true,
-        KeyCode::Tab | KeyCode::BackTab => st.tab = 1 - st.tab,
+        KeyCode::Char('/') => {
+            st.filtering = true;
+            st.sel[st.tab] = 0;
+        }
         KeyCode::Char('1') => st.tab = 0,
+        KeyCode::Tab | KeyCode::BackTab => st.tab = 1 - st.tab,
         KeyCode::Char('2') => st.tab = 1,
         // NOTE: vim j/k movement gave way to the lifecycle verbs (k = kill was
         // an explicit owner ask). Arrows / PgUp / Home remain for movement.
@@ -5393,7 +5556,10 @@ fn menu_select(st: &mut State, menu: usize, item: usize) -> Flow {
         0 => match item {
             // Session: New opens the modal (host is a pulldown inside it); Find.
             0 => st.open_modal(),
-            1 => st.filtering = true,
+            1 => {
+                st.filtering = true;
+                st.sel[st.tab] = 0;
+            }
             _ => {}
         },
         1 => match item {
@@ -6789,6 +6955,8 @@ mod storage_modal_tests {
             remote_status: Vec::new(),
             agent_hosts: HashMap::new(),
             sess_click_map: Vec::new(),
+            pane_focused: true,
+            just_focused_at: None,
             storage: None,
             disk_telemetry: Some(DiskTelemetry {
                 runtime: "docker".to_string(),
@@ -6886,5 +7054,187 @@ mod storage_modal_tests {
             }
             _ => panic!("expected Outcome::Cleanup"),
         }
+    }
+}
+
+#[cfg(test)]
+mod session_order_tests {
+    use super::*;
+
+    fn sess(id: &str, ws: Option<&str>, modified: &str, host: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            path: format!("/tmp/{id}.jsonl"),
+            created: Some(modified.into()),
+            modified: Some(modified.into()),
+            size_bytes: 1024,
+            line_count: 10,
+            workspace: ws.map(Into::into),
+            provider: Some("codex".into()),
+            host: host.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn search_flips_between_recent_clumped_and_alphabetical() {
+        assert_eq!(session_order_for(false, ""), SessionOrder::RecentClumped);
+        assert_eq!(session_order_for(true, ""), SessionOrder::Alphabetical);
+        assert_eq!(session_order_for(false, "nemesis"), SessionOrder::Alphabetical);
+        assert_eq!(session_order_for(true, "nemesis"), SessionOrder::Alphabetical);
+    }
+
+    #[test]
+    fn current_workspace_key_handles_windows_and_posix_paths() {
+        assert_eq!(
+            current_workspace_key(Path::new(
+                r"C:\Users\kordl\Code\DeepBlueDynamics\skiff\.nemesis8.toml"
+            ))
+            .as_deref(),
+            Some("/workspace/skiff")
+        );
+        assert_eq!(
+            current_workspace_key(Path::new("/home/kord/nemesis8/.nemesis8.toml")).as_deref(),
+            Some("/workspace/nemesis8")
+        );
+        assert_eq!(
+            current_workspace_key(Path::new(".nemesis8.toml")),
+            None
+        );
+        assert_eq!(
+            current_workspace_key(Path::new("/workspace/.nemesis8.toml")),
+            None
+        );
+    }
+
+    #[test]
+    fn recent_clumped_orders_by_latest_and_clumps_same_workspace_within_one_hour() {
+        // Timeline (newest -> oldest):
+        // 14:55 nemesis8 (n1)
+        // 14:40 hyperia  (h1)
+        // 14:30 nemesis8 (n2) -- 25m before n1 -> clumps under top nemesis8 header
+        // 14:15 hyperia  (h2) -- 25m before h1 -> clumps under hyperia header
+        // 10:00 nemesis8 (n3) -- >1h before n1 -> stays in its later burst below hyperia
+        // 09:50 nemesis8 (n4) -- 10m before n3 -> clumps with n3 (single header)
+        // 07-02 3dstuff  (old) -- alphabetically first, but chronologically last!
+        let sessions = vec![
+            sess("n1", Some("/workspace/nemesis8"), "2026-12-30T14:55:00Z", None),
+            sess("h1", Some("/workspace/hyperia"), "2026-12-30T14:40:00Z", None),
+            sess("n2", Some("/workspace/nemesis8"), "2026-12-30T14:30:00Z", None),
+            sess("h2", Some("/workspace/hyperia"), "2026-12-30T14:15:00Z", None),
+            sess("n3", Some("/workspace/nemesis8"), "2026-12-30T10:00:00Z", None),
+            sess("n4", Some("/workspace/nemesis8"), "2026-12-30T09:50:00Z", None),
+            sess("old", Some("/workspace/3dstuff"), "2026-07-02T19:46:00Z", None),
+        ];
+
+        let filtered = filter_sessions(&sessions, "");
+        let (idx, vis) = group_sessions(&sessions, filtered, SessionOrder::RecentClumped, None);
+        let ids: Vec<&str> = idx.iter().map(|&i| sessions[i].id.as_str()).collect();
+        assert_eq!(ids, vec!["n1", "n2", "h1", "h2", "n3", "n4", "old"]);
+
+        assert_eq!(
+            vis,
+            vec![
+                SessVis::Header("/workspace/nemesis8".into()),
+                SessVis::Session(0),
+                SessVis::Session(1),
+                SessVis::Header("/workspace/hyperia".into()),
+                SessVis::Session(2),
+                SessVis::Session(3),
+                SessVis::Header("/workspace/nemesis8".into()),
+                SessVis::Session(4),
+                SessVis::Session(5),
+                SessVis::Header("/workspace/3dstuff".into()),
+                SessVis::Session(6),
+            ]
+        );
+
+        // Switching to Alphabetical (when `/` is pressed) sorts A-Z with 3dstuff first.
+        let filtered_az = filter_sessions(&sessions, "");
+        let (idx_az, vis_az) =
+            group_sessions(&sessions, filtered_az, SessionOrder::Alphabetical, Some("/workspace/nemesis8"));
+        let ids_az: Vec<&str> = idx_az.iter().map(|&i| sessions[i].id.as_str()).collect();
+        assert_eq!(ids_az, vec!["old", "h1", "h2", "n1", "n2", "n3", "n4"]);
+        assert_eq!(vis_az[0], SessVis::Header("/workspace/3dstuff".into()));
+    }
+
+    #[test]
+    fn current_workspace_pins_to_top_ahead_of_newer_other_workspaces() {
+        let sessions = vec![
+            sess("n1", Some("/workspace/nemesis8"), "2026-12-31T18:00:00Z", None),
+            sess("h1", Some("/workspace/hyperia"), "2026-12-31T17:00:00Z", None),
+            sess("s_old", Some(r"C:\Users\kordl\Code\DeepBlueDynamics\skiff"), "2026-12-20T10:00:00Z", None),
+            sess("s_new", Some("/workspace/skiff"), "2026-12-29T12:00:00Z", None),
+            sess("a1", Some("/workspace/3dstuff"), "2026-07-02T19:46:00Z", None),
+        ];
+
+        let cur = current_workspace_key(Path::new(
+            r"C:\Users\kordl\Code\DeepBlueDynamics\skiff\.nemesis8.toml",
+        ));
+        let (idx, vis) = group_sessions(
+            &sessions,
+            filter_sessions(&sessions, ""),
+            SessionOrder::RecentClumped,
+            cur.as_deref(),
+        );
+        let ids: Vec<&str> = idx.iter().map(|&i| sessions[i].id.as_str()).collect();
+        assert_eq!(ids, vec!["s_new", "s_old", "n1", "h1", "a1"]);
+        assert_eq!(
+            vis,
+            vec![
+                SessVis::Header("/workspace/skiff".into()),
+                SessVis::Session(0),
+                SessVis::Session(1),
+                SessVis::Header("/workspace/nemesis8".into()),
+                SessVis::Session(2),
+                SessVis::Header("/workspace/hyperia".into()),
+                SessVis::Session(3),
+                SessVis::Header("/workspace/3dstuff".into()),
+                SessVis::Session(4),
+            ]
+        );
+
+        // If the current workspace has NO saved sessions, no empty header is shown.
+        let (idx_none, vis_none) = group_sessions(
+            &sessions,
+            filter_sessions(&sessions, ""),
+            SessionOrder::RecentClumped,
+            Some("/workspace/brandnew"),
+        );
+        let ids_none: Vec<&str> = idx_none.iter().map(|&i| sessions[i].id.as_str()).collect();
+        assert_eq!(ids_none, vec!["n1", "h1", "s_new", "s_old", "a1"]);
+        assert_eq!(vis_none[0], SessVis::Header("/workspace/nemesis8".into()));
+    }
+
+    #[test]
+    fn recent_clumped_never_repeats_adjacent_same_workspace_separator() {
+        // Two sessions in the same workspace 5 hours apart with nothing between them:
+        // must still emit only ONE workspace header.
+        let sessions = vec![
+            sess("a", Some("/workspace/nemesis8"), "2026-12-30T15:00:00Z", None),
+            sess("b", Some("/workspace/nemesis8"), "2026-12-30T10:00:00Z", None),
+        ];
+        let (idx, vis) = group_sessions(&sessions, vec![0, 1], SessionOrder::RecentClumped, None);
+        assert_eq!(idx, vec![0, 1]);
+        assert_eq!(
+            vis,
+            vec![
+                SessVis::Header("/workspace/nemesis8".into()),
+                SessVis::Session(0),
+                SessVis::Session(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn alphabetical_sinks_unknown_workspace_to_end() {
+        let sessions = vec![
+            sess("u", None, "2026-12-30T15:00:00Z", None),
+            sess("a", Some("/workspace/alpha"), "2026-12-30T14:00:00Z", None),
+        ];
+        let (idx, _) = group_sessions(&sessions, vec![0, 1], SessionOrder::Alphabetical, None);
+        assert_eq!(idx, vec![1, 0]);
+        // While in recent-clumped mode, the brand-new unknown-workspace session stays at the top.
+        let (idx_rec, _) = group_sessions(&sessions, vec![0, 1], SessionOrder::RecentClumped, None);
+        assert_eq!(idx_rec, vec![0, 1]);
     }
 }
