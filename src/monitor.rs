@@ -119,6 +119,9 @@ pub struct JsonlSink {
     max_bytes: u64,
     /// Running size of the current file, so we don't stat on every write.
     size: u64,
+    /// Persistent `O_APPEND` handle so each event is a single `write` instead
+    /// of `walk` + `openat` + `write` + `close` over the WSL2 9P mount.
+    file: Option<std::fs::File>,
 }
 
 impl JsonlSink {
@@ -136,7 +139,20 @@ impl JsonlSink {
             agent_id,
             max_bytes: 32 * 1024 * 1024,
             size,
+            file: None,
         })
+    }
+
+    fn ensure_open(&mut self) -> Result<&mut std::fs::File> {
+        if self.file.is_none() {
+            let f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .with_context(|| format!("opening {}", self.path.display()))?;
+            self.file = Some(f);
+        }
+        Ok(self.file.as_mut().expect("just opened"))
     }
 }
 
@@ -154,19 +170,26 @@ impl EventSink for JsonlSink {
             }
             None => serde_json::to_string(event)?,
         };
+        let line_bytes = line.len() as u64 + 1;
         // Phase B — rotate so the live file stays bounded (a chatty fs watcher
-        // otherwise grows it without limit). Rename to .1 and start fresh.
-        if self.size + line.len() as u64 + 1 > self.max_bytes {
+        // otherwise grows it without limit). Close handle first (required on
+        // Windows/9P before rename), rename to .1, and reopen fresh on write.
+        if self.size + line_bytes > self.max_bytes {
+            self.file = None;
             let _ = std::fs::rename(&self.path, self.path.with_extension("jsonl.1"));
             self.size = 0;
         }
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .with_context(|| format!("opening {}", self.path.display()))?;
-        writeln!(f, "{line}")?;
-        self.size += line.len() as u64 + 1;
+        let write_res = {
+            let f = self.ensure_open()?;
+            writeln!(f, "{line}")
+        };
+        if write_res.is_err() {
+            // Stale fd (e.g. external unlink/remount): reopen once and retry.
+            self.file = None;
+            let f = self.ensure_open()?;
+            writeln!(f, "{line}")?;
+        }
+        self.size += line_bytes;
         Ok(())
     }
 }
@@ -456,6 +479,83 @@ pub fn now_ts() -> u64 {
         .unwrap_or(0)
 }
 
+/// Hard limits for pruned non-recursive directory watching so `notify` never
+/// walks/watches `target-linux`, `.git`, `node_modules`, or sharded index trees
+/// over the WSL2 9P mount.
+const MAX_WATCH_DIRS: usize = 512;
+const MAX_WATCH_DEPTH: usize = 6;
+
+/// Walk `root` with directory pruning and register each non-pruned directory
+/// non-recursively with `watcher`. Returns the number of directories watched.
+fn watch_pruned_tree<W: notify::Watcher>(
+    watcher: &mut W,
+    root: &Path,
+    watched: &mut usize,
+    max_dirs: usize,
+    max_depth: usize,
+) -> notify::Result<()> {
+    use notify::RecursiveMode;
+
+    if *watched >= max_dirs {
+        return Ok(());
+    }
+    watcher.watch(root, RecursiveMode::NonRecursive)?;
+    *watched += 1;
+
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if *watched >= max_dirs || depth >= max_depth {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            if *watched >= max_dirs {
+                break;
+            }
+            let name = e.file_name();
+            let name_str = name.to_string_lossy();
+            if crate::collectors::is_pruned_dir(&name_str) {
+                continue;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                let p = e.path();
+                if watcher.watch(&p, RecursiveMode::NonRecursive).is_ok() {
+                    *watched += 1;
+                    stack.push((p, depth + 1));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True if `path` (relative to one of `roots`) traverses any pruned directory
+/// (e.g. `target-linux`, `.git`, `node_modules`, `lume-ti`). Checking relative
+/// components avoids false positives when a watch root itself sits inside a
+/// dotdir like `~/.nemesis8/...`.
+fn path_has_pruned_component(path: &Path, roots: &[&Path]) -> bool {
+    let rel = roots
+        .iter()
+        .find_map(|r| path.strip_prefix(r).ok())
+        .unwrap_or(path);
+    rel.components().any(|c| {
+        if let std::path::Component::Normal(os) = c {
+            crate::collectors::is_pruned_dir(&os.to_string_lossy())
+        } else {
+            false
+        }
+    })
+}
+
+fn relative_depth(path: &Path, roots: &[&Path]) -> usize {
+    let rel = roots
+        .iter()
+        .find_map(|r| path.strip_prefix(r).ok())
+        .unwrap_or(path);
+    rel.components().count()
+}
+
 /// Run the monitor loop forever. Watches `watch_dirs` for filesystem activity
 /// and emits a heartbeat every `heartbeat_secs`. Blocks; intended to be called
 /// from the monitor binary's main().
@@ -464,7 +564,7 @@ pub fn run_monitor(
     heartbeat_secs: u64,
     sink: &mut dyn EventSink,
 ) -> Result<()> {
-    use notify::{Event, RecursiveMode, Watcher};
+    use notify::{Event, EventKind};
 
     let pid = std::process::id();
     sink.write_event(&MonitorEvent::Status {
@@ -479,9 +579,16 @@ pub fn run_monitor(
         let _ = tx.send(res);
     })?;
 
+    let mut watched_dirs = 0usize;
     for dir in watch_dirs {
         if dir.exists() {
-            if let Err(e) = watcher.watch(dir, RecursiveMode::Recursive) {
+            if let Err(e) = watch_pruned_tree(
+                &mut watcher,
+                dir,
+                &mut watched_dirs,
+                MAX_WATCH_DIRS,
+                MAX_WATCH_DEPTH,
+            ) {
                 sink.write_event(&MonitorEvent::Status {
                     ts: now_ts(),
                     status: "watch_error".to_string(),
@@ -506,7 +613,41 @@ pub fn run_monitor(
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(Ok(event)) => {
-                emit_fs_event(sink, &event);
+                if matches!(event.kind, EventKind::Create(_)) {
+                    for path in &event.paths {
+                        if path_has_pruned_component(path, watch_dirs) {
+                            continue;
+                        }
+                        if path.extension().is_some_and(|x| x == "log") {
+                            log_tailer.note_log_file(path.clone());
+                            continue;
+                        }
+                        if watched_dirs < MAX_WATCH_DIRS {
+                            let depth = relative_depth(path, watch_dirs);
+                            if depth <= MAX_WATCH_DEPTH
+                                && std::fs::symlink_metadata(path)
+                                    .is_ok_and(|m| m.file_type().is_dir())
+                            {
+                                let _ = watch_pruned_tree(
+                                    &mut watcher,
+                                    path,
+                                    &mut watched_dirs,
+                                    MAX_WATCH_DIRS,
+                                    MAX_WATCH_DEPTH.saturating_sub(depth),
+                                );
+                            }
+                        }
+                    }
+                } else if matches!(event.kind, EventKind::Modify(_)) {
+                    for path in &event.paths {
+                        if !path_has_pruned_component(path, watch_dirs)
+                            && path.extension().is_some_and(|x| x == "log")
+                        {
+                            log_tailer.note_log_file(path.clone());
+                        }
+                    }
+                }
+                emit_fs_event(sink, &event, watch_dirs);
             }
             Ok(Err(e)) => {
                 let _ = sink.write_event(&MonitorEvent::Status {
@@ -586,7 +727,7 @@ pub fn run_monitor(
     Ok(())
 }
 
-fn emit_fs_event(sink: &mut dyn EventSink, event: &notify::Event) {
+fn emit_fs_event(sink: &mut dyn EventSink, event: &notify::Event, watch_dirs: &[&Path]) {
     use notify::EventKind;
 
     // Access events (inotify IN_ACCESS: a file read or a directory listing)
@@ -604,10 +745,14 @@ fn emit_fs_event(sink: &mut dyn EventSink, event: &notify::Event) {
     };
 
     for path in &event.paths {
-        let size_bytes = path
-            .metadata()
-            .map(|m| m.len())
-            .unwrap_or(0);
+        if path_has_pruned_component(path, watch_dirs) {
+            continue;
+        }
+        let size_bytes = if matches!(event.kind, EventKind::Remove(_)) {
+            0
+        } else {
+            path.metadata().map(|m| m.len()).unwrap_or(0)
+        };
         let _ = sink.write_event(&MonitorEvent::Fs {
             ts: now_ts(),
             path: path.to_string_lossy().to_string(),
@@ -634,6 +779,80 @@ mod tests {
         // a rotated backup exists and the live file stays bounded
         assert!(path.with_extension("jsonl.1").exists());
         assert!(std::fs::metadata(&path).unwrap().len() <= 256 + 128);
+    }
+
+    #[test]
+    fn jsonl_sink_keeps_handle_open_across_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let mut sink = JsonlSink::new(&path).unwrap();
+        assert!(sink.file.is_none());
+        sink.write_event(&MonitorEvent::Heartbeat { ts: 1, pid: 1 }).unwrap();
+        assert!(sink.file.is_some());
+        sink.write_event(&MonitorEvent::Heartbeat { ts: 2, pid: 1 }).unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(contents.lines().count(), 2);
+    }
+
+    #[test]
+    fn pruned_component_check_ignores_dot_prefix_in_watch_root() {
+        let root = Path::new("/home/user/.nemesis8/workspaces/n8-demo");
+        let roots = [root];
+        assert!(!path_has_pruned_component(&root.join("src/main.rs"), &roots));
+        assert!(path_has_pruned_component(
+            &root.join("nemesis8/target-linux/debug/foo"),
+            &roots
+        ));
+        assert!(path_has_pruned_component(
+            &root.join("hertz/data/lume-ti/stores/0/v1"),
+            &roots
+        ));
+        assert!(path_has_pruned_component(&root.join(".git/HEAD"), &roots));
+    }
+
+    #[test]
+    fn watch_pruned_tree_skips_pruned_dirs_and_respects_budget() {
+        struct RecordingWatcher(Vec<PathBuf>);
+        impl notify::Watcher for RecordingWatcher {
+            fn new<F: notify::EventHandler>(
+                _: F,
+                _: notify::Config,
+            ) -> notify::Result<Self> {
+                Ok(Self(Vec::new()))
+            }
+            fn watch(
+                &mut self,
+                path: &Path,
+                mode: notify::RecursiveMode,
+            ) -> notify::Result<()> {
+                assert_eq!(mode, notify::RecursiveMode::NonRecursive);
+                self.0.push(path.to_path_buf());
+                Ok(())
+            }
+            fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+                Ok(())
+            }
+            fn kind() -> notify::WatcherKind {
+                notify::WatcherKind::NullWatcher
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["src/nested", "target-linux/debug", "lume-ti/shards", ".git/objects", "docs"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        let mut w = RecordingWatcher(Vec::new());
+        let mut count = 0;
+        watch_pruned_tree(&mut w, dir.path(), &mut count, 64, 6).unwrap();
+
+        assert_eq!(count, w.0.len());
+        assert!(w.0.contains(&dir.path().to_path_buf()));
+        assert!(w.0.contains(&dir.path().join("src")));
+        assert!(w.0.contains(&dir.path().join("src/nested")));
+        assert!(w.0.contains(&dir.path().join("docs")));
+        assert!(!w.0.iter().any(|p| p.to_string_lossy().contains("target-linux")));
+        assert!(!w.0.iter().any(|p| p.to_string_lossy().contains("lume-ti")));
+        assert!(!w.0.iter().any(|p| p.to_string_lossy().contains(".git")));
     }
 
     fn spawn_status_server(status: u16) -> (String, std::thread::JoinHandle<()>) {

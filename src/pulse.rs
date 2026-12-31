@@ -107,12 +107,6 @@ impl PulseEmitter {
         }
 
         let post_url = format!("{}/api/pulse/liveness", self.url.trim_end_matches('/'));
-        let _ = sink.write_event(&MonitorEvent::Status {
-            ts: now_ts(),
-            status: "pulse_post".to_string(),
-            msg: format!("POSTing {} to {}", state.label(), post_url),
-        });
-
         match http_post_json(&post_url, state.liveness_body(), Some(&token)) {
             Ok(_) => self.last_post_time = Some(now),
             Err(e) => {
