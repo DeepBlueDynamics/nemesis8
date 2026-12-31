@@ -14,7 +14,7 @@ then jump to that section.
 | **Host CLI** — `src/main.rs`, `cli.rs`, `docker.rs`, `picker.rs`, `launcher.rs`, `names.rs`, `search.rs`, `gateway.rs`, `daemon.rs`, … (the `nemesis8` binary you type as `n8`) | **A. GitHub Release (binaries)** | bump version → push `main` → push tag | **Yes** |
 | **Container internals** — `MCP/*.py`, `providers/*.toml`, `Dockerfile` (thin), `src/entry.rs`, `src/worker.rs`, `src/monitor_main.rs` (things baked into the *agent container*) | **C. Container image** | bump + tag → `n8 build` (rides the release tarball) — OR build from a local repo checkout | **Yes\*** |
 | **Base-image deps** — `requirements.txt`, `Dockerfile.base` (Python/MCP runtime, system packages) | **B. Docker Hub base** | push `main` (auto-builds base) → `n8 build` | No |
-| **Installer / landing page** — `nuts.services/nemesis8-site/` (`install.ps1`, `install.sh`, `index.html`) | **D. Site (Cloud Run)** | `bash deploy.sh` | No |
+| **Installer / landing page + API** — `dbd-site` (`install.ps1`, `install.sh`, `/api/nemesis8/{models,version}`, `/nemesis`) | **D. Site (Cloud Run)** | deploy `dbd-site` (`deepblue-517019`) | No |
 
 > ⚠️ Rule of thumb: **`n8 build` builds the context for the installed binary's
 > version tag — NOT `main`.** On an installed binary (no local repo) `n8 build`
@@ -231,36 +231,30 @@ cd /path/to/nemesis8 && n8 build      # OR: NEMESIS8_PROJECT_DIR=/path/to/nemesi
 
 ---
 
-## D. Installer + landing page — `nemesis8.nuts.services`
+## D. Installer + landing page + API — `deepbluedynamics.com`
 
-For `nuts.services/nemesis8-site/` (the `install.ps1` / `install.sh` served at
-`nemesis8.nuts.services`, plus the landing page). This is a **Google Cloud Run**
-service, deployed manually. **The repo lives outside nemesis8** (it's its own
-repo under the `nuts.services` orchestration workspace).
+For `dbd-site` (serving the landing page at `https://deepbluedynamics.com/nemesis`,
+the installers at `https://deepbluedynamics.com/nemesis8/install.{sh,ps1}`, and the
+JSON endpoints `/api/nemesis8/models` and `/api/nemesis8/version`). This is a
+**Google Cloud Run** service (`deepblue-site` on GCP project `deepblue-517019`),
+maintained in the separate `dbd-site` repo.
 
-```bash
-cd C:/Users/kordl/Code/DeepBlueDynamics/nuts.services/nemesis8-site
-bash deploy.sh
-```
-
-- Needs `gcloud` authenticated to project `gnosis-459403`
-  (`gcloud auth login` if not — run it yourself in a terminal; it's interactive).
-- `deploy.sh` runs `gcloud builds submit` + `gcloud run deploy`
-  (service `nemesis8-site`, region `us-central1`, domain `nemesis8.nuts.services`).
-- nginx serves the scripts with `Cache-Control: no-cache`, so the fix is **live
-  immediately** after the deploy — no propagation wait.
-- ⚠️ This deploy is **manual and easy to forget** — if you change an installer
-  but don't run `deploy.sh`, the live URL keeps serving the old one.
+- Scripts are served with `Cache-Control: no-cache`, so installer fixes are **live
+  immediately** after deploy — no propagation wait.
+- ⚠️ This deploy is independent of `nemesis8` releases — if you change an installer
+  or `/api/nemesis8/*` endpoint in `dbd-site` without deploying it, the live URLs
+  keep serving the old version.
 
 ---
 
 ## Verifying a release
 
 ```bash
-gh run list -L 5                                   # recent CI runs
-gh release view vX.Y.Z                             # the GitHub release + assets
-docker pull deepbluedynamics/nemesis8-base:latest  # base image landed
-curl -fsSL https://nemesis8.nuts.services/install.sh | head   # live installer
+gh run list -L 5                                                 # recent CI runs
+gh release view vX.Y.Z                                           # the GitHub release + assets
+docker pull deepbluedynamics/nemesis8-base:latest                # base image landed
+curl -fsSL https://deepbluedynamics.com/nemesis8/install.sh | head   # live installer
+curl -fsSL https://deepbluedynamics.com/api/nemesis8/version         # live version API
 ```
 
 ## Common gotchas
