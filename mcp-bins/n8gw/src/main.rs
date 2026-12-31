@@ -96,6 +96,11 @@ fn handle_call(id: Option<Value>, params: Option<&Value>) -> Value {
         "trigger_list" => trigger_list(),
         "expose_port" => expose_port(&args),
         "unexpose_port" => unexpose_port(&args),
+        "fleet_status" => gw_mcp_tool("fleet_status", &json!({})),
+        "agent_events" => gw_mcp_tool("agent_events", &args),
+        "agent_net" => gw_mcp_tool("agent_net", &args),
+        "event_facets" => gw_mcp_tool("event_facets", &json!({})),
+        "telemetry_health" => gw_mcp_tool("telemetry_health", &json!({})),
         _ => Err(format!("unknown tool: {name}")),
     };
     match res {
@@ -167,6 +172,45 @@ fn tool_list() -> Vec<Value> {
             "name": "unexpose_port",
             "description": "Stop and release a previous expose_port mapping by id.",
             "inputSchema": obj(json!({ "id": p_str("mapping id returned by expose_port") }), json!(["id"]))
+        }),
+        // ── fleet telemetry (proxied to the gateway's own /mcp) ──────────────
+        json!({
+            "name": "fleet_status",
+            "description": "One row per nemesis8 agent: agent_id, provider, model, workspace, state, \
+                uptime, cpu_pct, mem_used_kb, net_rx_bps, net_tx_bps, tok_s, last_ts, session_path.",
+            "inputSchema": obj(json!({}), json!([]))
+        }),
+        json!({
+            "name": "agent_events",
+            "description": "Fleet events, newest first. Optional filters: agent_id, kinds, since, q, limit.",
+            "inputSchema": obj(
+                json!({
+                    "agent_id": p_str("filter by agent id"),
+                    "kinds": json!({ "type": "array", "items": { "type": "string" }, "description": "filter by event kinds" }),
+                    "since": json!({ "type": "integer", "description": "filter by timestamp (since)" }),
+                    "q": p_str("substring text query"),
+                    "limit": json!({ "type": "integer", "description": "max events (default 100)" }),
+                }),
+                json!([])
+            )
+        }),
+        json!({
+            "name": "agent_net",
+            "description": "Per-agent network rate history (rx/tx bps + sparkline). Optional window (default 16).",
+            "inputSchema": obj(
+                json!({ "window": json!({ "type": "integer", "description": "history window size" }) }),
+                json!([])
+            )
+        }),
+        json!({
+            "name": "event_facets",
+            "description": "Event counts grouped by kind.",
+            "inputSchema": obj(json!({}), json!([]))
+        }),
+        json!({
+            "name": "telemetry_health",
+            "description": "Telemetry health probe: events path, indexed count, newest ts, lag, tagged ratio.",
+            "inputSchema": obj(json!({}), json!([]))
         }),
     ]
 }
@@ -396,6 +440,42 @@ fn gw_request(method: &str, path: &str, body: Option<&Value>) -> Result<Value, G
         }
         // Transport error = couldn't reach the gateway = it's down. The whole point.
         Err(ureq::Error::Transport(_)) => Err(GwError::Down),
+    }
+}
+
+/// Proxy a fleet-telemetry read to the gateway's OWN MCP endpoint (`POST /mcp`,
+/// `tools/call`) and unwrap the text result. Keeps exact parity with the
+/// gateway's `nemesis8-telemetry` handler — same schemas, same code path — so
+/// those reads live on this single stdio built-in instead of a separate HTTP MCP
+/// that stdio-only agents (antigravity) can't reach. Calm when the gateway's down.
+fn gw_mcp_tool(tool: &str, args: &Value) -> Result<String, String> {
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": tool, "arguments": args }
+    });
+    match gw_request("POST", "/mcp", Some(&body)) {
+        Ok(v) => {
+            if let Some(e) = v.get("error") {
+                return Err(pretty(e));
+            }
+            // JSON-RPC envelope: result.content[0].text (a JSON string), with
+            // result.structuredContent as the fallback.
+            let result = v.get("result").cloned().unwrap_or(v);
+            if let Some(text) = result
+                .get("content")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("text"))
+                .and_then(|t| t.as_str())
+            {
+                return Ok(text.to_string());
+            }
+            if let Some(sc) = result.get("structuredContent") {
+                return Ok(pretty(sc));
+            }
+            Ok(pretty(&result))
+        }
+        Err(GwError::Down) => Ok(down_message()),
+        Err(GwError::Failed(e)) => Err(e),
     }
 }
 

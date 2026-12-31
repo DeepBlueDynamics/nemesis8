@@ -1,6 +1,6 @@
 [package]
 name = "n8gw"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "n8gw — MCP server giving nemesis8 agents a native, graceful client for the running nemesis8 gateway/control-plane (agents, triggers, status). Self-contained Rust, MCP stdio, no SDK. Rust replacement for nemesis8-orchestrator.py."
 

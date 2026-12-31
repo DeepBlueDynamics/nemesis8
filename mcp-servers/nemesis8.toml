@@ -1,8 +1,11 @@
 # nemesis8 — the gateway / control-plane MCP client (n8gw), native Rust binary at
-# /usr/local/bin/n8gw, stdio. Lets an agent reach the host gateway (agent_list/
-# spawn/kill, trigger_list, expose_port/unexpose_port) — graceful when the gateway
-# is down. On by default; disable per-workspace via config `disabled_builtins`.
-# Replaced nemesis8-orchestrator.py.
+# /usr/local/bin/n8gw, stdio. Lets an agent reach the host gateway — control
+# (agent_list/spawn/kill, trigger_list, expose_port/unexpose_port) AND fleet
+# telemetry (fleet_status, agent_events, agent_net, event_facets, telemetry_health,
+# proxied to the gateway's /mcp). Graceful when the gateway is down. On by default;
+# disable per-workspace via config `disabled_builtins`. Replaced
+# nemesis8-orchestrator.py, and absorbed the separate nemesis8-telemetry HTTP MCP
+# so stdio-only agents (antigravity) get telemetry too.
 [server]
 name = "nemesis8"
 command = "/usr/local/bin/n8gw"
