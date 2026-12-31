@@ -169,10 +169,7 @@ async fn main() -> Result<()> {
                 // Bare pipe, assuming the target shell — mirrors the Unix curl|sh
                 // form. A `powershell -c "…"` wrapper re-parses and breaks the pipe
                 // when pasted INTO PowerShell (where n8 runs), so never wrap it.
-                #[cfg(target_os = "windows")]
-                let install_hint = "irm https://nemesis8.nuts.services/install.ps1 | iex";
-                #[cfg(not(target_os = "windows"))]
-                let install_hint = "curl -fsSL https://nemesis8.nuts.services/install.sh | sh";
+                let install_hint = upgrade_install_command();
                 eprintln!("\r[nemesis8] update available: v{latest} (you have v{current})");
                 eprintln!("\r[nemesis8] upgrade: {install_hint}");
             }
@@ -1424,8 +1421,7 @@ async fn run_remote(
 
 /// Load environment variables from env files.
 /// Priority (later wins): ~/.nemesis8/env -> workspace .env -> workspace .*.env files
-/// Fetch the latest release tag from GitHub. Returns the version string (without 'v' prefix)
-/// or None if the check fails or times out.
+///
 /// True only for quick stdout commands where an async "update available"
 /// notice won't race a TUI (home screen / pickers) or an interactive container
 /// session. Everything that owns the terminal is excluded; it gets the notice
@@ -1443,20 +1439,64 @@ fn update_notice_allowed(cmd: &Option<Command>) -> bool {
     )
 }
 
-async fn fetch_latest_version() -> Option<String> {
+const DEFAULT_VERSION_URL: &str = "https://deepbluedynamics.com/api/nemesis8/version";
+const GITHUB_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/DeepBlueDynamics/nemesis8/releases/latest";
+const DEFAULT_MODELS_URL: &str = "https://deepbluedynamics.com/api/nemesis8/models";
+
+/// Platform-native one-liner printed by update notices and `n8 update`.
+fn upgrade_install_command() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "irm https://deepbluedynamics.com/nemesis8/install.ps1 | iex"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "curl -fsSL https://deepbluedynamics.com/nemesis8/install.sh | sh"
+    }
+}
+
+/// Fetch `tag_name` from a release/version JSON endpoint and strip any leading `'v'`.
+async fn fetch_version_from_url(client: &reqwest::Client, url: &str) -> Option<String> {
+    let resp = client.get(url).send().await.ok()?.error_for_status().ok()?;
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let tag = json["tag_name"].as_str()?;
+    let version = tag.trim().trim_start_matches('v');
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+/// Fetch the latest version using `primary_override` alone when set, otherwise
+/// try `primary_default` first and fall back to `fallback` on error.
+async fn fetch_latest_version_with(
+    primary_override: Option<&str>,
+    primary_default: &str,
+    fallback: &str,
+) -> Option<String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
         .user_agent(concat!("nemesis8/", env!("CARGO_PKG_VERSION")))
         .build()
         .ok()?;
-    let resp = client
-        .get("https://api.github.com/repos/DeepBlueDynamics/nemesis8/releases/latest")
-        .send()
-        .await
-        .ok()?;
-    let json: serde_json::Value = resp.json().await.ok()?;
-    let tag = json["tag_name"].as_str()?;
-    Some(tag.trim_start_matches('v').to_string())
+    if let Some(override_url) = primary_override.map(str::trim).filter(|u| !u.is_empty()) {
+        return fetch_version_from_url(&client, override_url).await;
+    }
+    if let Some(v) = fetch_version_from_url(&client, primary_default).await {
+        return Some(v);
+    }
+    fetch_version_from_url(&client, fallback).await
+}
+
+/// Fetch the latest release tag from deepbluedynamics.com (or `NEMESIS8_VERSION_URL`),
+/// falling back to GitHub Releases when unoverridden. Returns the version string
+/// (without `'v'` prefix) or `None` if the check fails or times out.
+async fn fetch_latest_version() -> Option<String> {
+    let override_url = std::env::var("NEMESIS8_VERSION_URL").ok();
+    fetch_latest_version_with(
+        override_url.as_deref(),
+        DEFAULT_VERSION_URL,
+        GITHUB_LATEST_RELEASE_URL,
+    )
+    .await
 }
 
 async fn self_update() -> Result<()> {
@@ -1465,7 +1505,9 @@ async fn self_update() -> Result<()> {
     eprint!("Checking for updates... ");
     let latest = match fetch_latest_version().await {
         Some(v) => v,
-        None => anyhow::bail!("Could not reach GitHub. Check your network connection."),
+        None => anyhow::bail!(
+            "Could not check latest version (deepbluedynamics.com / GitHub unreachable). Check your network connection."
+        ),
     };
 
     if latest == current {
@@ -1475,10 +1517,7 @@ async fn self_update() -> Result<()> {
 
     // Bare pipe — assume PowerShell (mirrors the Unix curl|sh form). A
     // `powershell -c "…"` wrapper breaks when pasted into PowerShell.
-    #[cfg(target_os = "windows")]
-    let cmd = "irm https://nemesis8.nuts.services/install.ps1 | iex";
-    #[cfg(not(target_os = "windows"))]
-    let cmd = "curl -fsSL https://nemesis8.nuts.services/install.sh | sh";
+    let cmd = upgrade_install_command();
 
     println!("update available: v{current} → v{latest}");
     println!("to upgrade, run:");
@@ -5217,15 +5256,25 @@ async fn fetch_model_catalog(
 /// timeout, result written to the cache) → stale disk cache → None.
 /// Endpoint override: NEMESIS8_MODELS_URL.
 async fn fetch_model_catalog_raw() -> Option<nemesis8::controlroom::ModelCatalog> {
-    use nemesis8::controlroom::ModelCatalog;
     let url = std::env::var("NEMESIS8_MODELS_URL")
-        .unwrap_or_else(|_| "https://nemesis8.nuts.services/models".to_string());
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_MODELS_URL.to_string());
     let cache_path = nemesis8::paths::nemesis_root().join("models-cache.json");
+    fetch_model_catalog_raw_from(&url, &cache_path).await
+}
+
+async fn fetch_model_catalog_raw_from(
+    url: &str,
+    cache_path: &Path,
+) -> Option<nemesis8::controlroom::ModelCatalog> {
+    use nemesis8::controlroom::ModelCatalog;
 
     // Fresh cache?
     if let (Ok(meta), Ok(text)) = (
-        std::fs::metadata(&cache_path),
-        std::fs::read_to_string(&cache_path),
+        std::fs::metadata(cache_path),
+        std::fs::read_to_string(cache_path),
     ) {
         if let Ok(cat) = serde_json::from_str::<ModelCatalog>(&text) {
             let ttl = if cat.ttl_seconds == 0 { 3600 } else { cat.ttl_seconds };
@@ -5248,9 +5297,10 @@ async fn fetch_model_catalog_raw() -> Option<nemesis8::controlroom::ModelCatalog
             .user_agent(concat!("nemesis8/", env!("CARGO_PKG_VERSION")))
             .build()
             .ok()?;
-        let text = client.get(&url).send().await.ok()?.text().await.ok()?;
+        let resp = client.get(url).send().await.ok()?.error_for_status().ok()?;
+        let text = resp.text().await.ok()?;
         let cat = serde_json::from_str::<ModelCatalog>(&text).ok()?;
-        let _ = std::fs::write(&cache_path, &text);
+        let _ = std::fs::write(cache_path, &text);
         Some(cat)
     }
     .await;
@@ -5259,7 +5309,7 @@ async fn fetch_model_catalog_raw() -> Option<nemesis8::controlroom::ModelCatalog
     }
 
     // Stale cache beats nothing.
-    std::fs::read_to_string(&cache_path)
+    std::fs::read_to_string(cache_path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
 }
@@ -6080,5 +6130,130 @@ mod ergo_host_catalog_tests {
         restore("AWS_BEARER_TOKEN_BEDROCK", prev_tok);
         restore("AWS_REGION", prev_reg);
         restore("AWS_BEDROCK_REGION", prev_br_reg);
+    }
+}
+
+#[cfg(test)]
+mod remote_endpoints_tests {
+    use super::*;
+    use axum::{Router, http::StatusCode, routing::get};
+
+    async fn spawn_test_server(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn default_urls_and_install_hint_use_deepbluedynamics() {
+        assert_eq!(
+            DEFAULT_VERSION_URL,
+            "https://deepbluedynamics.com/api/nemesis8/version"
+        );
+        assert_eq!(
+            DEFAULT_MODELS_URL,
+            "https://deepbluedynamics.com/api/nemesis8/models"
+        );
+        let cmd = upgrade_install_command();
+        assert!(cmd.contains("https://deepbluedynamics.com/nemesis8/install."));
+        assert!(!cmd.contains("nuts.services"));
+    }
+
+    #[tokio::test]
+    async fn fetch_latest_version_handles_primary_fallback_and_override() {
+        let app = Router::new()
+            .route(
+                "/api/nemesis8/version",
+                get(|| async {
+                    r#"{"ok":true,"tag_name":"v0.29.11","version":"0.29.11","install_sh":"https://deepbluedynamics.com/nemesis8/install.sh"}"#
+                }),
+            )
+            .route(
+                "/err",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, r#"{"tag_name":"v9.9.9"}"#) }),
+            )
+            .route("/github", get(|| async { r#"{"tag_name":"v0.29.12"}"# }));
+        let base = spawn_test_server(app).await;
+
+        let primary_ok = fetch_latest_version_with(
+            None,
+            &format!("{base}/api/nemesis8/version"),
+            &format!("{base}/github"),
+        )
+        .await;
+        assert_eq!(primary_ok.as_deref(), Some("0.29.11"));
+
+        // Non-2xx primary falls back to GitHub when unoverridden.
+        let fallback_ok = fetch_latest_version_with(
+            None,
+            &format!("{base}/err"),
+            &format!("{base}/github"),
+        )
+        .await;
+        assert_eq!(fallback_ok.as_deref(), Some("0.29.12"));
+
+        // Explicit NEMESIS8_VERSION_URL override must not fall back on error.
+        let override_err = fetch_latest_version_with(
+            Some(&format!("{base}/err")),
+            &format!("{base}/api/nemesis8/version"),
+            &format!("{base}/github"),
+        )
+        .await;
+        assert_eq!(override_err, None);
+    }
+
+    #[tokio::test]
+    async fn fetch_model_catalog_raw_rejects_non_2xx_and_preserves_stale_cache() {
+        let app = Router::new()
+            .route(
+                "/err-json",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "{}") }),
+            )
+            .route(
+                "/ok",
+                get(|| async {
+                    r#"{"ttl_seconds":3600,"providers":{"claude":{"ok":true,"default":"claude-opus-4-6","models":[{"id":"claude-opus-4-6","label":"Claude Opus 4.6"}]}}}"#
+                }),
+            );
+        let base = spawn_test_server(app).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("models-cache.json");
+        let cached_json = r#"{"ttl_seconds":3600,"providers":{"claude":{"ok":true,"default":"claude-sonnet-4-6","models":[{"id":"claude-sonnet-4-6","label":"Claude Sonnet 4.6"}]}}}"#;
+        std::fs::write(&cache_path, cached_json).unwrap();
+        let stale_time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cache_path)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+
+        // HTTP 500 with `{}` body must NOT overwrite cache; returns stale cache instead.
+        let cat = fetch_model_catalog_raw_from(&format!("{base}/err-json"), &cache_path)
+            .await
+            .unwrap();
+        assert_eq!(
+            cat.providers["claude"].default.as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        assert_eq!(std::fs::read_to_string(&cache_path).unwrap(), cached_json);
+
+        // HTTP 200 updates cache and returns fresh catalog.
+        let fresh = fetch_model_catalog_raw_from(&format!("{base}/ok"), &cache_path)
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh.providers["claude"].default.as_deref(),
+            Some("claude-opus-4-6")
+        );
+        assert!(
+            std::fs::read_to_string(&cache_path)
+                .unwrap()
+                .contains("claude-opus-4-6")
+        );
     }
 }

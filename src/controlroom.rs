@@ -5149,20 +5149,30 @@ mod tests {
 
     #[test]
     fn test_model_catalog_parses_endpoint_shape() {
-        // Mirrors the live nemesis8.nuts.services/models envelope.
+        // Mirrors the live deepbluedynamics.com/api/nemesis8/models envelope.
         let json = r#"{
-            "generated_at": "2026-06-12T20:47:13Z",
+            "generated_at": "2026-12-08T23:17:53.191854Z",
             "ttl_seconds": 3600,
             "providers": {
                 "claude": {
                     "ok": true,
+                    "source": "curated",
                     "default": "claude-sonnet-4-6",
                     "models": [
-                        {"id": "claude-opus-4-8", "label": "Claude Opus 4.8"},
+                        {"id": "claude-opus-4-6", "label": "Claude Opus 4.6"},
                         {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6"}
                     ]
                 },
-                "grok": {"ok": false, "error": "XAI_API_KEY not configured", "models": []}
+                "grok": {"ok": false, "error": "XAI_API_KEY not configured", "models": []},
+                "opencode2": {
+                    "ok": true,
+                    "default": "openai/gpt-5.4",
+                    "models": [
+                        {"id": "openai/gpt-5.4", "label": "openai: GPT-5.4"},
+                        {"id": "anthropic/claude-sonnet-4-6", "label": "anthropic: Claude Sonnet 4.6"}
+                    ]
+                },
+                "antigravity": {"ok": false, "error": "antigravity (agy) has no model selection", "models": []}
             }
         }"#;
         let cat: ModelCatalog = serde_json::from_str(json).unwrap();
@@ -5171,8 +5181,11 @@ mod tests {
         assert!(claude.ok);
         assert_eq!(claude.default.as_deref(), Some("claude-sonnet-4-6"));
         assert_eq!(claude.models.len(), 2);
-        assert_eq!(claude.models[0].id, "claude-opus-4-8");
+        assert_eq!(claude.models[0].id, "claude-opus-4-6");
         assert!(!cat.providers["grok"].ok);
+        assert_eq!(cat.providers["opencode2"].default.as_deref(), Some("openai/gpt-5.4"));
+        assert_eq!(cat.providers["opencode2"].models[0].id, "openai/gpt-5.4");
+        assert!(cat.providers["antigravity"].models.is_empty());
     }
 
     #[test]
