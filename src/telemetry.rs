@@ -131,18 +131,14 @@ impl TelemetryState {
         let mut out = String::new();
         let mut accepted = 0usize;
         let mut deduped = 0usize;
+        let mut batch_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut batch_ids: Vec<String> = Vec::new();
         for ev in events {
-            if let Some(id) = ev.get("id").and_then(|v| v.as_str()) {
-                if members.contains(id) {
+            let ev_id = ev.get("id").and_then(|v| v.as_str());
+            if let Some(id) = ev_id {
+                if members.contains(id) || batch_seen.contains(id) {
                     deduped += 1;
                     continue;
-                }
-                members.insert(id.to_string());
-                order.push_back(id.to_string());
-                while order.len() > INGEST_SEEN_CAP {
-                    if let Some(evicted) = order.pop_front() {
-                        members.remove(&evicted);
-                    }
                 }
             }
             let mut obj = ev.clone();
@@ -151,6 +147,10 @@ impl TelemetryState {
                     .or_insert_with(|| serde_json::Value::String(agent_id.to_string()));
             }
             if let Ok(line) = serde_json::to_string(&obj) {
+                if let Some(id) = ev_id {
+                    batch_seen.insert(id);
+                    batch_ids.push(id.to_string());
+                }
                 out.push_str(&line);
                 out.push('\n');
                 accepted += 1;
@@ -164,9 +164,20 @@ impl TelemetryState {
                 .open(&path)?;
             file.write_all(out.as_bytes())?;
         }
+
+        // Only record accepted IDs in the dedup ring AFTER the disk write
+        // succeeds, so a failed write (503) never poisons a caller's retry.
+        for id in batch_ids {
+            members.insert(id.clone());
+            order.push_back(id);
+            while order.len() > INGEST_SEEN_CAP {
+                if let Some(evicted) = order.pop_front() {
+                    members.remove(&evicted);
+                }
+            }
+        }
         Ok((accepted, deduped))
     }
-
     /// Ingest events synthesized host-side (not written to events.jsonl) — the
     /// tailer's `tool_call` events. Adds each to the live ring, the search
     /// store, and the SSE broadcast ONCE, and buffers it so refresh() can
@@ -1330,6 +1341,54 @@ mod tests {
             assert_eq!(v["agent_id"], "hy-pane-42", "every line stamped: {line}");
             assert!(v["kind"].is_string());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_pushed_events_failed_write_does_not_poison_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "n8-telemetry-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = TelemetryState::new(100);
+        state.monitor_dir = dir.clone();
+
+        // Block the target JSONL path with a directory so OpenOptions::open fails.
+        let target = dir.join("events.hy-pane-retry.jsonl");
+        std::fs::create_dir_all(&target).unwrap();
+
+        let batch = vec![
+            json!({"kind":"fs","ts":1,"path":"/w/a.rs","id":"r1"}),
+            json!({"kind":"fs","ts":1,"path":"/w/a.rs","id":"r1"}),
+            json!({"kind":"fs","ts":2,"path":"/w/b.rs","id":"r2"}),
+        ];
+        assert!(
+            state.append_pushed_events("hy-pane-retry", &batch).is_err(),
+            "first attempt must fail while target path is a directory"
+        );
+
+        // Clear the fault and retry the exact same batch: r1 and r2 must NOT
+        // be treated as already-seen duplicates from the failed write.
+        std::fs::remove_dir(&target).unwrap();
+        let (accepted, deduped) = state
+            .append_pushed_events("hy-pane-retry", &batch)
+            .unwrap();
+        assert_eq!((accepted, deduped), (2, 1), "r1+r2 accepted, only intra-batch dup r1 deduped");
+
+        let body = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(body.lines().count(), 2);
+
+        // Subsequent retry after a successful write IS deduped.
+        let (accepted2, deduped2) = state
+            .append_pushed_events("hy-pane-retry", &batch)
+            .unwrap();
+        assert_eq!((accepted2, deduped2), (0, 3));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
