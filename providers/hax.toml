@@ -6,13 +6,13 @@
 # finds what the daemon serves). Cloud backends: openai / anthropic /
 # openrouter / codex via their standard key envs (forwarded by build_env).
 #
-# v1 wiring (verified against upstream docs 2026-08-19): install, launch,
-# one-shot, backend selection. TO PROBE on a live image, then wire:
-#   - exact XDG config + session paths (plain-text; enables n8 session
-#     listing/resume — hax natively has -c / --resume=ID)
-#   - whether OLLAMA_HOST below is honored (undocumented; standard convention)
-# hax has NO MCP support upstream (minimalist by design) — the built-in tool
-# bench does not apply to this provider.
+# Verified against /usr/local/bin/hax v0.8.0:
+#   - hax ignores OLLAMA_HOST; Ollama endpoint is configured via
+#     $XDG_CONFIG_HOME/hax/config.json (`providers.ollama.base_url`).
+#   - Inside n8 containers, XDG_CONFIG_HOME=/opt/nemesis8 so config_dir.path is
+#     "hax" (not ".config/hax").
+#   - hax core has NO native MCP support upstream (minimalist by design; see
+#     upstream OleksandrChekhovskyi/hax-mcp for optional CLI+SKILL.md bridging).
 [provider]
 name = "hax"
 emoji = "🪓"
@@ -28,10 +28,18 @@ version = "latest"
 binary_name = "hax"
 
 [provider.config_dir]
-# hax manages its own plain-text XDG config; no MCP to generate.
-path = ".config/hax"
-format = "none"
-filename = ""
+# hax reads $XDG_CONFIG_HOME/hax/config.json (XDG_CONFIG_HOME=/opt/nemesis8 in
+# containers). No native MCP; config_defaults wires the host Ollama endpoint.
+path = "hax"
+format = "json"
+filename = "config.json"
+mcp_key = ""
+
+[provider.config_defaults]
+provider = "ollama"
+
+[provider.config_defaults.providers.ollama]
+base_url = "http://host.docker.internal:11434/v1"
 
 [provider.prompt]
 # One-shot: hax -p "prompt"
@@ -42,12 +50,12 @@ persona = "You are hax, a minimalist terminal-native coding agent."
 # Delivery deferred until the config/instructions path is probed in-image.
 
 [provider.model]
-# --provider selects the BACKEND (ollama | llama.cpp | openai | anthropic |
-# openrouter | codex); model choice is auto-discovered / interactive. Default
-# to local ollama — the reason this provider exists in n8.
-flag = "--provider"
-default = "ollama"
+# Backend defaults to ollama via config_defaults above; --model selects the
+# Ollama model id (discovered via host OLLAMA_HOST in n8's picker).
+flag = "--model"
 env_source = "CODEX_DEFAULT_MODEL"
+local_daemon_env = "OLLAMA_HOST"
+local_daemon_default_url = "http://localhost:11434"
 
 [provider.api_keys]
 # Local ollama needs none; cloud backends read their own envs.
@@ -58,6 +66,9 @@ supports_sessions = false
 
 [provider.env_overrides]
 HOME = "/opt/nemesis8"
-# Container must reach the HOST's ollama daemon, not its own loopback.
-# Unverified whether hax reads OLLAMA_HOST (standard convention) — probe.
+# Pin hax's default backend to ollama even when ~/.codex/auth.json exists on
+# the shared data home (verified live against hax v0.8.0).
+HAX_PROVIDER = "ollama"
+# Used by n8's in-container local model discovery; hax itself reads base_url
+# from $XDG_CONFIG_HOME/hax/config.json above.
 OLLAMA_HOST = "http://host.docker.internal:11434"

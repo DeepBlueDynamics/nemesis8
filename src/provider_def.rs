@@ -2688,3 +2688,98 @@ mod credentialed_models_tests {
         assert!(err_max.contains("8192..=131072"));
     }
 }
+
+#[cfg(test)]
+mod hax_and_grok_provider_tests {
+    use super::*;
+
+    fn load_provider(name: &str) -> ProviderDef {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("providers")
+            .join(format!("{name}.toml"));
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        toml::from_str(&raw)
+            .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()))
+    }
+
+    #[test]
+    fn test_parse_hax_provider_ollama_config() {
+        let def = load_provider("hax");
+        assert_eq!(def.provider.name, "hax");
+        assert_eq!(def.provider.binary, "hax");
+        assert_eq!(def.provider.config_dir.path, "hax");
+        assert_eq!(def.provider.config_dir.format, "json");
+        assert_eq!(def.provider.config_dir.filename, "config.json");
+        assert!(def.provider.config_dir.mcp_key.is_empty());
+        assert_eq!(def.provider.model.flag.as_deref(), Some("--model"));
+        assert_eq!(def.provider.model.local_daemon_env.as_deref(), Some("OLLAMA_HOST"));
+        assert_eq!(
+            def.provider.model.local_daemon_default_url.as_deref(),
+            Some("http://localhost:11434")
+        );
+        let defaults = def
+            .provider
+            .config_defaults
+            .as_ref()
+            .expect("hax config_defaults");
+        assert_eq!(defaults["provider"], "ollama");
+        assert_eq!(
+            defaults["providers"]["ollama"]["base_url"],
+            "http://host.docker.internal:11434/v1"
+        );
+        assert_eq!(
+            def.provider.env_overrides.get("HAX_PROVIDER").map(String::as_str),
+            Some("ollama")
+        );
+    }
+    #[test]
+    fn test_parse_grok_provider() {
+        let def = load_provider("grok");
+        assert_eq!(def.provider.name, "grok");
+        assert_eq!(def.provider.binary, "grok");
+        assert_eq!(def.provider.model.flag.as_deref(), Some("--model"));
+        assert_eq!(def.provider.model.default.as_deref(), Some("grok-build"));
+        assert_eq!(
+            def.provider.danger.flag.as_deref(),
+            Some("--always-approve")
+        );
+        assert_eq!(def.provider.prompt.flag.as_deref(), Some("-p"));
+        let login = def
+            .provider
+            .login
+            .command
+            .as_deref()
+            .expect("grok login command");
+        assert!(
+            login.contains("grok login --device-auth"),
+            "login must use device-auth, got {login}"
+        );
+        assert!(def.provider.login.callback_ports.is_empty());
+        assert_eq!(
+            def.provider.env_overrides.get("GROK_SANDBOX").map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(
+            def.provider
+                .env_overrides
+                .get("GROK_DISABLE_AUTOUPDATER")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            def.provider.env_overrides.get("GROK_HOME").map(String::as_str),
+            Some("/opt/nemesis8/.grok")
+        );
+        assert_eq!(
+            def.provider
+                .env_overrides
+                .get("GROK_TELEMETRY_ENABLED")
+                .map(String::as_str),
+            Some("0")
+        );
+        let flags = &def.provider.validation.flags;
+        assert!(flags.iter().any(|f| f == "--model"), "flags={flags:?}");
+        assert!(flags.iter().any(|f| f == "--resume"), "flags={flags:?}");
+    }
+}
