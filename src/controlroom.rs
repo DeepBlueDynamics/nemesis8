@@ -12,8 +12,8 @@
 use anyhow::Result;
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseButton, MouseEventKind,
+        self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -534,6 +534,8 @@ struct State {
     confirm_delete: Option<String>, // delete-confirm modal (agent name)
     confirm_gateway: Option<GatewayConfirm>, // start/stop gateway confirmation
     needs_config_prompt: bool,  // startup: cwd has no .nemesis8.toml → offer to create one
+    pane_focused: bool,         // terminal focus state (CSI ? 1004 h FocusGained/FocusLost)
+    just_focused_at: Option<std::time::Instant>, // swallows the click that acquired pane focus
     pin_sel: Option<String>,    // re-pin selection to this agent after refresh
     help: Option<u8>,           // Help overlay: 1 = Keys, 2 = About
     modal: Option<NewModal>,    // New-session modal
@@ -696,7 +698,12 @@ pub fn run(
     // raw mode + alt screen ("half in / half out"). Mirrors docker::TermGuard.
     let _guard = ControlRoomGuard;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableFocusChange
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -718,6 +725,8 @@ pub fn run(
         // in a fresh dir). Answered once; `y` opens the Tools picker (its Save
         // writes the file), `n` dismisses.
         needs_config_prompt: !ctx.config_path.exists(),
+        pane_focused: true,
+        just_focused_at: None,
         pin_sel: None,
         help: None,
         modal: None,
@@ -955,7 +964,16 @@ pub fn run(
                         }
                     }
                 }
+                Event::FocusLost => {
+                    on_focus_lost(&mut st);
+                }
+                Event::FocusGained => {
+                    on_focus_gained(&mut st, std::time::Instant::now());
+                }
                 Event::Mouse(m) => {
+                    if should_swallow_focus_mouse(&mut st, &m, std::time::Instant::now()) {
+                        continue;
+                    }
                     if let Some(action) = on_mouse(&mut st, m, area, bar_r, tabs_r, table_r, &ctx, &running, &run_idx, last) {
                         match action {
                             Flow::Return(a) => return Ok(a),
@@ -969,7 +987,13 @@ pub fn run(
     })();
 
     disable_raw_mode().ok();
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture).ok();
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableFocusChange
+    )
+    .ok();
     terminal.show_cursor().ok();
     result
 }
@@ -987,10 +1011,60 @@ impl Drop for ControlRoomGuard {
             io::stdout(),
             LeaveAlternateScreen,
             DisableMouseCapture,
+            DisableFocusChange,
             crossterm::cursor::Show
         )
         .ok();
     }
+}
+
+/// Window after `Event::FocusGained` during which the focus-acquiring mouse
+/// click arriving on the same gesture is consumed without firing UI hit-tests.
+const FOCUS_CLICK_GUARD: std::time::Duration = std::time::Duration::from_millis(150);
+
+fn on_focus_lost(st: &mut State) {
+    st.pane_focused = false;
+    st.just_focused_at = None;
+}
+
+fn on_focus_gained(st: &mut State, now: std::time::Instant) {
+    if !st.pane_focused {
+        st.just_focused_at = Some(now);
+    }
+    st.pane_focused = true;
+}
+
+/// Swallow a mouse click whose sole purpose was focusing an unfocused terminal
+/// pane so focusing the pane never dismisses an open modal or triggers a button.
+fn should_swallow_focus_mouse(
+    st: &mut State,
+    m: &event::MouseEvent,
+    now: std::time::Instant,
+) -> bool {
+    if !st.pane_focused {
+        if matches!(m.kind, MouseEventKind::Down(_)) {
+            st.pane_focused = true;
+            st.just_focused_at = None;
+        }
+        return true;
+    }
+    if let Some(t) = st.just_focused_at {
+        if now.saturating_duration_since(t) <= FOCUS_CLICK_GUARD {
+            match m.kind {
+                MouseEventKind::Down(_) => {
+                    st.just_focused_at = None;
+                    return true;
+                }
+                MouseEventKind::Up(_) | MouseEventKind::Drag(_) => {
+                    return true;
+                }
+                _ => {}
+            }
+        } else {
+            st.just_focused_at = None;
+        }
+    }
+    false
 }
 
 enum Flow {
@@ -4727,14 +4801,18 @@ fn on_mouse(
         }
         return Some(Flow::Continue);
     }
-    // No-config startup prompt grabs the mouse first.
+    // No-config startup prompt grabs the mouse first. Only explicit Yes/No
+    // button clicks dismiss it — never click-outside (`!hit(fr, ..)`), because
+    // this prompt opens unsolicited at startup and clicking anywhere in the
+    // pane (including to focus the pane in terminals without CSI ? 1004 h focus
+    // reporting) would otherwise silently answer "No" and make it vanish.
     if st.needs_config_prompt {
         if let MouseEventKind::Down(MouseButton::Left) = m.kind {
-            let (fr, yb, nb) = confirm_rects(area);
+            let (_fr, yb, nb) = confirm_rects(area);
             if hit(yb, col, row) {
                 st.needs_config_prompt = false;
                 open_tools_for(st, st.cwd_config.clone());
-            } else if hit(nb, col, row) || !hit(fr, col, row) {
+            } else if hit(nb, col, row) {
                 st.needs_config_prompt = false;
             }
         }
@@ -5314,6 +5392,8 @@ mod tests {
             confirm_delete: None,
             confirm_gateway: None,
             needs_config_prompt: false,
+            pane_focused: true,
+            just_focused_at: None,
             pin_sel: None,
             help: None,
             modal: None,
@@ -5719,6 +5799,130 @@ mod tests {
                 "ollama/glm-5:cloud",
                 "bedrock-runtime/global.amazon.ergo-1.0",
             ]
+        );
+    }
+
+    #[test]
+    fn startup_config_prompt_ignores_outside_clicks_and_accepts_explicit_buttons() {
+        let area = Rect::new(0, 0, 154, 68);
+        let bar_r = Rect::new(0, 0, 154, 1);
+        let tabs_r = Rect::new(0, 1, 154, 1);
+        let table_r = Rect::new(0, 2, 154, 64);
+        let ctx = Ctx::default();
+        let (fr, yb, nb) = confirm_rects(area);
+
+        // 1. Clicking outside the 48x8 box (e.g. clicking into the pane background)
+        //    must NOT dismiss the startup `.nemesis8.toml` prompt.
+        let mut st = build_test_state();
+        st.needs_config_prompt = true;
+        on_mouse(
+            &mut st,
+            build_mouse_event(MouseEventKind::Down(MouseButton::Left), 5, 5),
+            area,
+            bar_r,
+            tabs_r,
+            table_r,
+            &ctx,
+            &[],
+            &[],
+            0,
+        );
+        assert!(
+            st.needs_config_prompt,
+            "click outside confirm frame must keep startup .nemesis8.toml prompt visible"
+        );
+        assert!(st.tools.is_none());
+
+        // Clicking inside the frame border/body away from buttons also keeps it open.
+        on_mouse(
+            &mut st,
+            build_mouse_event(MouseEventKind::Down(MouseButton::Left), fr.x + 1, fr.y + 1),
+            area,
+            bar_r,
+            tabs_r,
+            table_r,
+            &ctx,
+            &[],
+            &[],
+            0,
+        );
+        assert!(st.needs_config_prompt);
+
+        // 2. Clicking explicit "No (n/esc)" dismisses without opening Tools.
+        on_mouse(
+            &mut st,
+            build_mouse_event(MouseEventKind::Down(MouseButton::Left), nb.x + 1, nb.y),
+            area,
+            bar_r,
+            tabs_r,
+            table_r,
+            &ctx,
+            &[],
+            &[],
+            0,
+        );
+        assert!(!st.needs_config_prompt);
+        assert!(st.tools.is_none());
+
+        // 3. Clicking explicit "Yes (y)" dismisses and opens Tools picker.
+        st.needs_config_prompt = true;
+        on_mouse(
+            &mut st,
+            build_mouse_event(MouseEventKind::Down(MouseButton::Left), yb.x + 1, yb.y),
+            area,
+            bar_r,
+            tabs_r,
+            table_r,
+            &ctx,
+            &[],
+            &[],
+            0,
+        );
+        assert!(!st.needs_config_prompt);
+        assert!(st.tools.is_some());
+    }
+
+    #[test]
+    fn focus_acquiring_mouse_click_is_swallowed_without_dismissing_modals_or_blocking_next_click() {
+        let mut st = build_test_state();
+        let t0 = std::time::Instant::now();
+        let down = build_mouse_event(MouseEventKind::Down(MouseButton::Left), 10, 10);
+        let up = build_mouse_event(MouseEventKind::Up(MouseButton::Left), 10, 10);
+
+        // Normal click while focused is NOT swallowed.
+        assert!(!should_swallow_focus_mouse(&mut st, &down, t0));
+
+        // Terminal sends FocusLost, then FocusGained + MouseDown on the same click.
+        on_focus_lost(&mut st);
+        assert!(!st.pane_focused);
+        on_focus_gained(&mut st, t0);
+        assert!(
+            should_swallow_focus_mouse(&mut st, &down, t0 + std::time::Duration::from_millis(5)),
+            "the mouse-down that focused the pane must be swallowed"
+        );
+        // The Very Next intentional click (even 30ms later) goes straight through!
+        assert!(
+            !should_swallow_focus_mouse(&mut st, &down, t0 + std::time::Duration::from_millis(35)),
+            "subsequent click after focus click was consumed must not be swallowed"
+        );
+
+        // Terminal sends MouseDown slightly BEFORE FocusGained while unfocused.
+        on_focus_lost(&mut st);
+        assert!(should_swallow_focus_mouse(&mut st, &down, t0));
+        assert!(st.pane_focused, "mouse-down while unfocused restores focus state");
+        on_focus_gained(&mut st, t0 + std::time::Duration::from_millis(2));
+        assert!(
+            !should_swallow_focus_mouse(&mut st, &down, t0 + std::time::Duration::from_millis(25)),
+            "already-focused pane does not re-arm the guard on redundant FocusGained"
+        );
+
+        // Keyboard focus switch (FocusGained without a click) expires after FOCUS_CLICK_GUARD.
+        on_focus_lost(&mut st);
+        on_focus_gained(&mut st, t0);
+        assert!(should_swallow_focus_mouse(&mut st, &up, t0 + std::time::Duration::from_millis(10)));
+        assert!(
+            !should_swallow_focus_mouse(&mut st, &down, t0 + std::time::Duration::from_millis(200)),
+            "click after guard window following keyboard pane focus must work normally"
         );
     }
 }

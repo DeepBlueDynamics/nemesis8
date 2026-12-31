@@ -59,8 +59,20 @@ pub fn list_sessions(session_dirs: &[&str]) -> Result<Vec<SessionInfo>> {
         collect_sessions(dir_path, &mut sessions)?;
     }
 
-    // Sort by modified time (newest first)
-    sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
+    // Sort by modified time (newest first), preferring per-container isolated DBs
+    // on timestamp ties, then deduplicate by session ID so a session resumed into
+    // a container-local SQLite clone never appears twice alongside its older source DB.
+    sessions.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| {
+                let a_isolated = a.path.contains("/containers/") || a.path.contains("\\containers\\");
+                let b_isolated = b.path.contains("/containers/") || b.path.contains("\\containers\\");
+                b_isolated.cmp(&a_isolated)
+            })
+    });
+    let mut seen = std::collections::HashSet::new();
+    sessions.retain(|s| seen.insert(s.id.clone()));
 
     Ok(sessions)
 }
@@ -561,6 +573,103 @@ pub fn provider_session_db(
                 && (db_parent.is_empty()
                     || p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) == Some(db_parent))
         })
+}
+
+fn sqlite_effective_mtime(db: &Path) -> std::time::SystemTime {
+    let base = std::fs::metadata(db)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let mut wal_os = db.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal = std::fs::metadata(Path::new(&wal_os))
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::UNIX_EPOCH);
+    base.max(wal)
+}
+
+/// All sqlite session stores matching a provider's declaration under `home`:
+/// both isolated per-container `<session_dir>/containers/<agent>/<db_parent>/<db_file>`
+/// stores and the legacy shared `<session_dir>/<db_file>`, ordered newest-write first
+/// (consulting `.db-wal` mtime as well, with per-container DBs winning ties).
+pub fn provider_session_dbs(
+    home: &Path,
+    session_dirs: &[String],
+    db_file: &str,
+    db_parent: &str,
+) -> Vec<std::path::PathBuf> {
+    if db_file.trim().is_empty() {
+        return Vec::new();
+    }
+    let matches_parent = |p: &Path| {
+        db_parent.is_empty()
+            || p.parent()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str())
+                == Some(db_parent)
+    };
+    let mut found: Vec<(std::time::SystemTime, bool, std::path::PathBuf)> = Vec::new();
+    for dir in session_dirs {
+        let root_dir = home.join(dir.trim());
+        let containers_dir = root_dir.join("containers");
+        if let Ok(entries) = std::fs::read_dir(&containers_dir) {
+            for entry in entries.flatten() {
+                let slot = entry.path();
+                if !slot.is_dir() {
+                    continue;
+                }
+                let candidate = if db_parent.is_empty() {
+                    slot.join(db_file)
+                } else {
+                    slot.join(db_parent).join(db_file)
+                };
+                if candidate.is_file() && matches_parent(&candidate) {
+                    found.push((sqlite_effective_mtime(&candidate), true, candidate));
+                }
+            }
+        }
+        let legacy = root_dir.join(db_file);
+        if legacy.is_file() && matches_parent(&legacy) {
+            found.push((sqlite_effective_mtime(&legacy), false, legacy));
+        }
+    }
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    found.into_iter().map(|(_, _, p)| p).collect()
+}
+
+/// Locate the most recently updated SQLite session DB in `dbs` containing `target_id`
+/// (exact match first across all `dbs`, then case-insensitive prefix match, then
+/// suffix match, mirroring `find_session`).
+pub fn find_session_db_containing_id(
+    dbs: &[std::path::PathBuf],
+    reader: &str,
+    target_id: &str,
+) -> Option<std::path::PathBuf> {
+    let needle = target_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let per_db: Vec<(&std::path::PathBuf, std::collections::HashSet<String>)> = dbs
+        .iter()
+        .map(|db| (db, scan_db_session_ids(db, reader, None)))
+        .collect();
+    if let Some((db, _)) = per_db.iter().find(|(_, ids)| ids.contains(needle)) {
+        return Some((*db).clone());
+    }
+    let lower = needle.to_lowercase();
+    if let Some((db, _)) = per_db
+        .iter()
+        .find(|(_, ids)| ids.iter().any(|id| id.to_lowercase().starts_with(&lower)))
+    {
+        return Some((*db).clone());
+    }
+    per_db
+        .iter()
+        .find(|(_, ids)| ids.iter().any(|id| id.to_lowercase().ends_with(&lower)))
+        .map(|(db, _)| (*db).clone())
 }
 
 /// Session ids in a provider's sqlite store (`session_db_reader`: "opencode" or
@@ -1417,6 +1526,72 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         assert!(scan_db_session_ids(&db, "unknown-reader", None).is_empty());
         assert!(scan_db_session_ids(&root.join("missing.db"), "opencode", None).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn per_container_opencode_dbs_discover_dedup_and_resolve_by_id() {
+        let root = std::env::temp_dir().join(format!("n8-isolated-dbs-{}", uuid::Uuid::new_v4()));
+        let share = root.join(".local").join("share").join("opencode");
+        std::fs::create_dir_all(&share).unwrap();
+
+        let legacy_db = share.join("opencode.db");
+        {
+            let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_v2 (id TEXT, directory TEXT, title TEXT, version TEXT, time_updated INTEGER, time_created INTEGER);
+                 INSERT INTO session_v2 VALUES ('ses_legacy_only_123456', '/workspace/old', 'old', '2.4.5', 1700000001000, 1700000000000);
+                 INSERT INTO session_v2 VALUES ('ses_resumed_shared_999', '/workspace/nemesis8', 'orig', '2.4.5', 1700000002000, 1700000000000);",
+            )
+            .unwrap();
+        }
+
+        let c1_dir = share.join("containers").join("n8-alpha").join("opencode");
+        std::fs::create_dir_all(&c1_dir).unwrap();
+        let c1_db = c1_dir.join("opencode.db");
+        {
+            let conn = rusqlite::Connection::open(&c1_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_v2 (id TEXT, directory TEXT, title TEXT, version TEXT, time_updated INTEGER, time_created INTEGER);
+                 INSERT INTO session_v2 VALUES ('ses_resumed_shared_999', '/workspace/nemesis8', 'resumed', '2.4.5', 1700000099000, 1700000000000);
+                 INSERT INTO session_v2 VALUES ('ses_alpha_fresh_abcdef', '/workspace/nemesis8', 'fresh', '2.4.5', 1700000050000, 1700000040000);",
+            )
+            .unwrap();
+        }
+
+        let dbs = provider_session_dbs(
+            &root,
+            &[".local/share/opencode".to_string()],
+            "opencode.db",
+            "opencode",
+        );
+        assert_eq!(dbs.len(), 2);
+        assert!(dbs.contains(&legacy_db));
+        assert!(dbs.contains(&c1_db));
+
+        // Exact, prefix, and suffix lookup resolve to the matching container DB.
+        assert_eq!(
+            find_session_db_containing_id(&dbs, "opencode", "ses_alpha_fresh_abcdef").as_deref(),
+            Some(c1_db.as_path())
+        );
+        assert_eq!(
+            find_session_db_containing_id(&dbs, "opencode", "ses_alpha").as_deref(),
+            Some(c1_db.as_path())
+        );
+        assert_eq!(
+            find_session_db_containing_id(&dbs, "opencode", "123456").as_deref(),
+            Some(legacy_db.as_path())
+        );
+
+        let listed = list_sessions(&[share.to_str().unwrap()]).unwrap();
+        assert_eq!(listed.len(), 3, "resumed session must appear once: {listed:?}");
+        let resumed = listed.iter().find(|s| s.id == "ses_resumed_shared_999").unwrap();
+        assert_eq!(
+            Path::new(&resumed.path),
+            c1_db.as_path(),
+            "newest modified timestamp from container clone must win dedup"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -227,6 +227,12 @@ pub struct ConfigDirSpec {
     /// (set-if-unset) so host-only and image-only updates both isolate state.
     #[serde(default)]
     pub isolated_state_env: Option<String>,
+    /// Relative file paths under the shared state home (`/opt/nemesis8/.local/state`)
+    /// seeded into `isolated_state_env` at container boot and synced back on exit
+    /// (e.g. `["opencode/model.json"]` so user recent/favorite model choices persist
+    /// across containers without sharing daemon lockfiles like `service.json`).
+    #[serde(default)]
+    pub isolated_state_seed_files: Vec<String>,
 }
 
 /// Container-local root under which `isolated_config_env` directories live
@@ -1824,6 +1830,12 @@ pub struct HooksSpec {
     /// declared per provider here.
     #[serde(default)]
     pub session_db_reader: String,
+    /// Optional env var pointing the CLI at a per-container SQLite session DB path
+    /// under `session_dirs[0]/containers/<agent_id>/<session_db_parent>/<session_db_file>`
+    /// (e.g. `OPENCODE_DB`), preventing cross-container `@opencode/SessionRestart`
+    /// hijacking and SQLite WAL lock contention while keeping all sessions discoverable.
+    #[serde(default)]
+    pub session_db_env: Option<String>,
     /// How to pass a session ID to the provider binary.
     /// "--resume" → `<bin> --resume <id>` (flag)
     /// None → `<bin> resume <id>` (subcommand, Codex style)
@@ -1842,6 +1854,16 @@ pub struct HooksSpec {
     /// Keys are relative destinations; values are absolute image source paths.
     #[serde(default)]
     pub bundled_config_dirs: HashMap<String, String>,
+}
+
+impl HooksSpec {
+    /// Non-empty `session_db_env` name, if declared by the provider TOML.
+    pub fn resolved_session_db_env(&self) -> Option<&str> {
+        self.session_db_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -2457,10 +2479,37 @@ mod credentialed_models_tests {
             ),
             std::path::PathBuf::from("/var/lib/nemesis8/config/opencode")
         );
-        // Shared persistent SQLite + auth home remains .local/share/opencode.
+        assert_eq!(
+            oc1.config_dir.isolated_state_seed_files,
+            vec!["opencode/model.json"]
+        );
+        assert_eq!(
+            oc2.config_dir.isolated_state_seed_files,
+            vec!["opencode/model.json"]
+        );
+        // Shared persistent SQLite + auth home remains .local/share/opencode,
+        // with per-container OPENCODE_DB isolation under containers/<agent_id>/opencode/opencode.db.
         assert_eq!(oc1.hooks.session_dirs, vec![".local/share/opencode"]);
         assert_eq!(oc2.hooks.session_dirs, vec![".local/share/opencode"]);
         assert_eq!(oc2.hooks.session_db_file, "opencode.db");
+        assert_eq!(oc1.hooks.resolved_session_db_env(), Some("OPENCODE_DB"));
+        assert_eq!(oc2.hooks.resolved_session_db_env(), Some("OPENCODE_DB"));
+        assert_eq!(
+            oc1.config_defaults.as_ref().unwrap()["snapshot"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            oc1.config_defaults.as_ref().unwrap()["autoupdate"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            oc2.config_defaults.as_ref().unwrap()["snapshot"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            oc2.config_defaults.as_ref().unwrap()["autoupdate"],
+            serde_json::json!(false)
+        );
         assert_eq!(oc1.credentialed_models.len(), 2);
         assert_eq!(oc1.credentialed_models, oc2.credentialed_models);
 

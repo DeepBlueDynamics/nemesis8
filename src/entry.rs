@@ -1038,6 +1038,46 @@ fn run_provider(def: &ProviderDef, prompt: Option<&str>, interactive: bool, dang
     if let Some(ref ov) = prepared_overlay {
         cmd.env(&ov.env_name, &ov.json);
     }
+    let home_for_session_db = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(CODEX_HOME));
+    let agent_slot_id = std::env::var("NEMESIS8_AGENT_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "agent".to_string());
+    let preset_session_db = spec
+        .hooks
+        .resolved_session_db_env()
+        .and_then(|k| std::env::var(k).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let prepared_session_db = match prepare_isolated_session_db(
+        spec,
+        &home_for_session_db,
+        &agent_slot_id,
+        session_id.as_deref(),
+        preset_session_db.as_deref(),
+    ) {
+        Ok(sdb) => sdb,
+        Err(e) => {
+            elog!("[nemesis8-entry] warning: could not prepare isolated session DB: {e}");
+            None
+        }
+    };
+    if let Some(ref sdb) = prepared_session_db {
+        cmd.env(&sdb.env_name, &sdb.db_path);
+        if preset_session_db.is_none() {
+            elog!(
+                "[nemesis8-entry] isolated {}={} ({})",
+                sdb.env_name,
+                sdb.db_path.display(),
+                spec.name
+            );
+        }
+    }
     // Add user-installed MCP packages to PYTHONPATH so pip-installed deps are visible
     let mcp_packages = format!("{}/mcp-packages", CODEX_HOME);
     let pythonpath = std::env::var("PYTHONPATH").unwrap_or_default();
@@ -1101,18 +1141,22 @@ fn run_provider(def: &ProviderDef, prompt: Option<&str>, interactive: bool, dang
             dirs
         })
         .unwrap_or_default();
-    let session_db: Option<(PathBuf, String)> = ws_marker_base.as_ref().and_then(|home| {
-        if spec.hooks.session_db_file.is_empty() {
-            return None;
-        }
-        nemesis8::session::provider_session_db(
-            home,
-            &spec.hooks.session_dirs,
-            &spec.hooks.session_db_file,
-            &spec.hooks.session_db_parent,
-        )
-        .map(|p| (p, spec.hooks.session_db_reader.clone()))
-    });
+    let session_db: Option<(PathBuf, String)> = if let Some(ref sdb) = prepared_session_db {
+        Some((sdb.db_path.clone(), spec.hooks.session_db_reader.clone()))
+    } else {
+        ws_marker_base.as_ref().and_then(|home| {
+            if spec.hooks.session_db_file.is_empty() {
+                return None;
+            }
+            nemesis8::session::provider_session_db(
+                home,
+                &spec.hooks.session_dirs,
+                &spec.hooks.session_db_file,
+                &spec.hooks.session_db_parent,
+            )
+            .map(|p| (p, spec.hooks.session_db_reader.clone()))
+        })
+    };
     let container_ws = workspace_root();
     let sessions_before = snapshot_session_ids(&session_scan_dirs, session_db.as_ref(), &container_ws);
 
@@ -1215,6 +1259,29 @@ fn run_provider(def: &ProviderDef, prompt: Option<&str>, interactive: bool, dang
             nemesis8::session::write_workspace_marker(base, id, &mark_ws);
         }
     }
+
+    if let Some(state_dir) = spec
+        .config_dir
+        .resolved_isolated_state_env()
+        .and_then(|env_name| std::env::var(env_name).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        let shared_state_home = ws_marker_base
+            .as_deref()
+            .unwrap_or_else(|| Path::new(CODEX_HOME))
+            .join(".local")
+            .join("state");
+        if let Err(e) = sync_back_isolated_state_files(spec, &state_dir, &shared_state_home) {
+            elog!("[nemesis8-entry] warning: could not sync isolated state files back: {e}");
+        }
+    }
+
+    cleanup_empty_isolated_session_db(
+        prepared_session_db.as_ref(),
+        &spec.hooks.session_db_reader,
+    );
 
     // Reset the title to a sensible default when the provider exits so the
     // user's shell isn't left wearing a stale agent name.
@@ -1551,21 +1618,28 @@ fn apply_model_config_key(
 
 /// Write (or clear) the launch model in the provider's config file when the
 /// provider TOML declares `[provider.model].config_key` (e.g. opencode2).
-fn write_launch_model_to_config(spec: &ProviderSpec, provider_dir: &Path) -> anyhow::Result<()> {
+fn write_launch_model_to_config(
+    spec: &ProviderSpec,
+    provider_dir: &Path,
+    is_isolated: bool,
+) -> anyhow::Result<()> {
     let Some(key) = spec.model.config_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) else {
         return Ok(());
     };
     let path = provider_dir.join(&spec.config_dir.filename);
-    // When overlay_env delivers the per-session config (opencode / opencode2),
-    // keep the shared config file free of `model` so concurrent containers never
-    // stomp each other's selection.
+    // When overlay_env delivers per-session config AND the config dir is shared
+    // across containers, keep the shared file free of `model` so concurrent
+    // containers never stomp each other's selection. When writing into an
+    // isolated container-local config dir, write the explicit launch model
+    // directly into `opencode.json` as well (clearing it when none is resolved
+    // so OpenCode falls through cleanly to `$XDG_STATE_HOME/opencode/model.json`).
     let uses_overlay = spec
         .config_dir
         .overlay_env
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
-    let model = if uses_overlay {
+    let model = if uses_overlay && !is_isolated {
         None
     } else {
         resolve_launch_model(spec)
@@ -1930,6 +2004,253 @@ where
     bindings
 }
 
+fn safe_relative_seed_path(rel: &str) -> Option<&Path> {
+    let p = Path::new(rel.trim());
+    (!p.as_os_str().is_empty()
+        && p.is_relative()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_))))
+    .then_some(p)
+}
+
+/// Seed specific relative user-preference files (declared in
+/// `spec.config_dir.isolated_state_seed_files`, e.g. `opencode/model.json`)
+/// from the shared state home (`/opt/nemesis8/.local/state`) into the
+/// container-local state home (`/var/lib/nemesis8/state`) when absent.
+fn seed_isolated_state_files(
+    spec: &ProviderSpec,
+    shared_state_home: &Path,
+    isolated_state_home: &Path,
+) -> anyhow::Result<()> {
+    if spec.config_dir.isolated_state_seed_files.is_empty()
+        || shared_state_home == isolated_state_home
+        || !shared_state_home.is_dir()
+    {
+        return Ok(());
+    }
+    for rel in &spec.config_dir.isolated_state_seed_files {
+        let Some(rel_path) = safe_relative_seed_path(rel) else {
+            continue;
+        };
+        let src = shared_state_home.join(rel_path);
+        let dst = isolated_state_home.join(rel_path);
+        if !src.is_file() || dst.exists() {
+            continue;
+        }
+        if src.extension().is_some_and(|e| e == "json") {
+            let bytes = std::fs::read(&src)?;
+            if serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
+                elog!(
+                    "[nemesis8-entry] warning: skipping corrupt JSON state seed {}",
+                    src.display()
+                );
+                continue;
+            }
+        }
+        copy_file_atomic_if_changed(&src, &dst)?;
+    }
+    Ok(())
+}
+
+/// Sync updated user-preference files from the container-local state home back
+/// into the shared state home on clean agent exit, validating `.json` files
+/// before overwriting so a truncated file can never corrupt shared state.
+fn sync_back_isolated_state_files(
+    spec: &ProviderSpec,
+    isolated_state_home: &Path,
+    shared_state_home: &Path,
+) -> anyhow::Result<()> {
+    if spec.config_dir.isolated_state_seed_files.is_empty()
+        || isolated_state_home == shared_state_home
+        || !isolated_state_home.is_dir()
+    {
+        return Ok(());
+    }
+    for rel in &spec.config_dir.isolated_state_seed_files {
+        let Some(rel_path) = safe_relative_seed_path(rel) else {
+            continue;
+        };
+        let src = isolated_state_home.join(rel_path);
+        if !src.is_file() {
+            continue;
+        }
+        if src.extension().is_some_and(|e| e == "json") {
+            let bytes = std::fs::read(&src)?;
+            if serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
+                elog!(
+                    "[nemesis8-entry] warning: skipping corrupt JSON state sync {}",
+                    src.display()
+                );
+                continue;
+            }
+        }
+        let dst = shared_state_home.join(rel_path);
+        copy_file_atomic_if_changed(&src, &dst)?;
+    }
+    Ok(())
+}
+
+/// Maximum SQLite session DB size (`64 MiB`) cloned into a fresh container slot
+/// on `n8 resume`. Per-container OpenCode DBs are ~350 KB – a few MB; oversized
+/// legacy pre-isolation shared DBs fall back directly to their original path.
+const MAX_CLONEABLE_SESSION_DB_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedSessionDb {
+    env_name: String,
+    db_path: PathBuf,
+    prune_slot_if_empty: Option<PathBuf>,
+}
+
+fn clone_sqlite_session_db_for_resume(src_db: &Path, dst_db: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = dst_db.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = dst_db.as_os_str().to_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(Path::new(&p));
+    }
+    let src_conn = rusqlite::Connection::open_with_flags(
+        src_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = src_conn.busy_timeout(Duration::from_secs(2));
+    let dst_str = dst_db
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 session DB path: {}", dst_db.display()))?;
+    src_conn.execute("VACUUM INTO ?1", [dst_str])?;
+    drop(src_conn);
+
+    let dst_conn = rusqlite::Connection::open(dst_db)?;
+    // Clear any dangling `time_busy` or `wake_on_restart` inbox entries copied
+    // from a prior crashed/concurrent run so OpenCode's `@opencode/SessionRestart`
+    // never fires unsolicited auto-drain prompts on resume.
+    let _ = dst_conn.execute(
+        "UPDATE session_v2 SET time_busy = NULL, resume_attempts = 0 WHERE time_busy IS NOT NULL",
+        [],
+    );
+    let _ = dst_conn.execute("DELETE FROM session_inbox WHERE wake_on_restart != 0", []);
+    Ok(())
+}
+
+/// Prepare a container-isolated SQLite session database path when the provider
+/// declares `[provider.hooks].session_db_env` (e.g. `OPENCODE_DB`), cloning the
+/// source DB on `n8 resume <id>` when compact (`<= 64 MiB`).
+fn prepare_isolated_session_db(
+    spec: &ProviderSpec,
+    home: &Path,
+    agent_id: &str,
+    resume_session_id: Option<&str>,
+    preset_db_env: Option<&str>,
+) -> anyhow::Result<Option<PreparedSessionDb>> {
+    let Some(env_name) = spec.hooks.resolved_session_db_env() else {
+        return Ok(None);
+    };
+    let db_file = spec.hooks.session_db_file.trim();
+    let Some(first_session_dir) = spec
+        .hooks
+        .session_dirs
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    if db_file.is_empty() {
+        return Ok(None);
+    }
+
+    if let Some(preset) = preset_db_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(PreparedSessionDb {
+            env_name: env_name.to_string(),
+            db_path: PathBuf::from(preset),
+            prune_slot_if_empty: None,
+        }));
+    }
+
+    let mut safe_agent: String = agent_id
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe_agent.is_empty() {
+        safe_agent = "agent".to_string();
+    }
+
+    let slot_dir = home
+        .join(first_session_dir)
+        .join("containers")
+        .join(&safe_agent);
+    let db_parent = spec.hooks.session_db_parent.trim();
+    let target_parent = if db_parent.is_empty() {
+        slot_dir.clone()
+    } else {
+        slot_dir.join(db_parent)
+    };
+    let target_db = target_parent.join(db_file);
+
+    if let Some(rid) = resume_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !target_db.is_file() {
+            let dbs = nemesis8::session::provider_session_dbs(
+                home,
+                &spec.hooks.session_dirs,
+                db_file,
+                db_parent,
+            );
+            if let Some(src_db) = nemesis8::session::find_session_db_containing_id(
+                &dbs,
+                &spec.hooks.session_db_reader,
+                rid,
+            ) {
+                if src_db != target_db {
+                    let size = std::fs::metadata(&src_db).map(|m| m.len()).unwrap_or(u64::MAX);
+                    if size <= MAX_CLONEABLE_SESSION_DB_BYTES
+                        && clone_sqlite_session_db_for_resume(&src_db, &target_db).is_ok()
+                    {
+                        return Ok(Some(PreparedSessionDb {
+                            env_name: env_name.to_string(),
+                            db_path: target_db,
+                            prune_slot_if_empty: Some(slot_dir),
+                        }));
+                    }
+                    // Oversized pre-isolation legacy DB (or unreadable source):
+                    // point directly at `src_db` so legacy resumes stay instant.
+                    return Ok(Some(PreparedSessionDb {
+                        env_name: env_name.to_string(),
+                        db_path: src_db,
+                        prune_slot_if_empty: None,
+                    }));
+                }
+            }
+        }
+    }
+
+    std::fs::create_dir_all(&target_parent)?;
+    Ok(Some(PreparedSessionDb {
+        env_name: env_name.to_string(),
+        db_path: target_db,
+        prune_slot_if_empty: Some(slot_dir),
+    }))
+}
+
+/// Remove a container-scoped SQLite slot directory on exit if the CLI exited
+/// without creating any sessions (keeps `.local/share/opencode/containers/`
+/// clutter-free after quick open-and-quit runs).
+fn cleanup_empty_isolated_session_db(prepared: Option<&PreparedSessionDb>, reader: &str) {
+    let Some(sdb) = prepared else {
+        return;
+    };
+    let Some(ref slot_dir) = sdb.prune_slot_if_empty else {
+        return;
+    };
+    let is_empty = !sdb.db_path.is_file()
+        || nemesis8::session::scan_db_session_ids(&sdb.db_path, reader, None).is_empty();
+    if is_empty {
+        let _ = std::fs::remove_dir_all(slot_dir);
+    }
+}
+
 /// Ensure container-local state & config directories exist and export their env
 /// vars (set-if-unset) before `write_provider_config` and `run_provider`.
 fn prepare_isolated_provider_env(spec: &ProviderSpec) -> anyhow::Result<()> {
@@ -1939,6 +2260,7 @@ fn prepare_isolated_provider_env(spec: &ProviderSpec) -> anyhow::Result<()> {
         Path::new(nemesis8::provider_def::CONTAINER_ISOLATED_STATE_HOME),
         |k| std::env::var(k).ok(),
     );
+    let state_env_name = spec.config_dir.resolved_isolated_state_env();
     for binding in bindings {
         std::fs::create_dir_all(&binding.dir)?;
         if !binding.was_preset {
@@ -1951,6 +2273,15 @@ fn prepare_isolated_provider_env(spec: &ProviderSpec) -> anyhow::Result<()> {
                 binding.dir.display(),
                 spec.name
             );
+        }
+        if state_env_name == Some(binding.env_name.as_str()) {
+            let shared_state_home = Path::new(CODEX_HOME).join(".local").join("state");
+            if let Err(e) = seed_isolated_state_files(spec, &shared_state_home, &binding.dir) {
+                elog!(
+                    "[nemesis8-entry] warning: could not seed isolated state files for {}: {e}",
+                    spec.name
+                );
+            }
         }
     }
     Ok(())
@@ -2009,7 +2340,14 @@ fn sanitize_seeded_settings_json(doc: &mut serde_json::Value, spec: &ProviderSpe
                     }
                 }
                 _ => {
-                    obj.remove(k);
+                    // Strip `$schema` and values matching our own defaults so stale
+                    // generated defaults refresh cleanly, while preserving explicit
+                    // user overrides (e.g. `"snapshot": true` or `"autoupdate": true`)
+                    // in `/opt/nemesis8/opencode/opencode.json` so `merge_json_missing`
+                    // honors them.
+                    if k == "$schema" || obj.get(k) == Some(v) {
+                        obj.remove(k);
+                    }
                 }
             }
         }
@@ -2297,7 +2635,7 @@ fn write_provider_config_with_dirs(
         // Enumerate the local daemon's models into the agent's config (generic;
         // opencode → main config, pi → models.json) so it can select them.
         write_local_models(spec, &provider_dir)?;
-        write_launch_model_to_config(spec, &provider_dir)?;
+        write_launch_model_to_config(spec, &provider_dir, is_isolated)?;
 
         elog!(
             "[nemesis8-entry] wrote {} config (no MCP servers)",
@@ -2703,7 +3041,7 @@ fn write_provider_config_with_dirs(
     // `--model ollama/glm-5.2:cloud` was discarded and it fell back to its own
     // default. Enumeration must run wherever the config is written.
     write_local_models(spec, &provider_dir)?;
-    write_launch_model_to_config(spec, &provider_dir)?;
+    write_launch_model_to_config(spec, &provider_dir, is_isolated)?;
 
     elog!(
         "[nemesis8-entry] wrote {} config with {} MCP tools",
@@ -3374,6 +3712,9 @@ fn spawn_tool_tailer(
                 let Some((ref db_path, ref reader)) = resolved_db else {
                     return;
                 };
+                if !db_path.is_file() {
+                    return;
+                }
                 if session_id.is_none() {
                     let now = snapshot_session_ids(&dirs, resolved_db.as_ref(), &cws);
                     session_id = now
@@ -4950,6 +5291,8 @@ mod opencode_isolation_tests {
         for doc in [&doc_a, &doc_b] {
             assert_eq!(doc["theme"], "gruvbox");
             assert_eq!(doc["keybinds"]["leader"], "ctrl+x");
+            assert_eq!(doc["snapshot"], false);
+            assert_eq!(doc["autoupdate"], false);
             assert_eq!(doc["provider"]["anthropic"]["name"], "Custom Anthropic");
             assert_eq!(doc["provider"]["ollama"]["name"], "Ollama (local)");
             assert!(doc["provider"]["ollama"].get("models").is_none());
@@ -5084,5 +5427,195 @@ mod opencode_isolation_tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert!(!entries.iter().any(|n| n.contains(".tmp.")));
+    }
+
+    #[test]
+    fn isolated_state_seeds_and_syncs_back_model_json_without_touching_service_json_or_corrupt_json() {
+        let def: ProviderDef = toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+        let spec = &def.provider;
+
+        let temp = tempfile::tempdir().unwrap();
+        let shared_state = temp.path().join("shared-state");
+        let isolated_state = temp.path().join("isolated-state");
+        std::fs::create_dir_all(shared_state.join("opencode")).unwrap();
+
+        let initial_model = r#"{"recent":[{"providerID":"ollama","modelID":"glm-5.4:cloud"}]}"#;
+        std::fs::write(shared_state.join("opencode/model.json"), initial_model).unwrap();
+        std::fs::write(
+            shared_state.join("opencode/service.json"),
+            r#"{"password":"shared-daemon-lock"}"#,
+        )
+        .unwrap();
+
+        // 1. Boot seed copies opencode/model.json and skips daemon lockfiles like service.json.
+        seed_isolated_state_files(spec, &shared_state, &isolated_state).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(isolated_state.join("opencode/model.json")).unwrap(),
+            initial_model
+        );
+        assert!(
+            !isolated_state.join("opencode/service.json").exists(),
+            "daemon service.json must remain container-local"
+        );
+
+        // 2. Clean exit syncs updated valid model.json back to shared state.
+        let updated_model = r#"{"recent":[{"providerID":"ollama","modelID":"qwen3-coder:cloud"}]}"#;
+        std::fs::write(isolated_state.join("opencode/model.json"), updated_model).unwrap();
+        std::fs::write(
+            isolated_state.join("opencode/service.json"),
+            r#"{"password":"container-a-daemon"}"#,
+        )
+        .unwrap();
+        sync_back_isolated_state_files(spec, &isolated_state, &shared_state).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(shared_state.join("opencode/model.json")).unwrap(),
+            updated_model
+        );
+        assert_eq!(
+            std::fs::read_to_string(shared_state.join("opencode/service.json")).unwrap(),
+            r#"{"password":"shared-daemon-lock"}"#
+        );
+
+        // 3. Truncated/corrupt JSON in container state never overwrites valid shared model.json.
+        std::fs::write(isolated_state.join("opencode/model.json"), "{truncated").unwrap();
+        sync_back_isolated_state_files(spec, &isolated_state, &shared_state).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(shared_state.join("opencode/model.json")).unwrap(),
+            updated_model
+        );
+    }
+
+    #[test]
+    fn isolated_opencode_config_preserves_user_snapshot_override_and_writes_explicit_launch_model() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let shared_dir = temp.path().join("shared/opencode");
+        let isolated_dir = temp.path().join("isolated/opencode");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+
+        // User explicitly opted back into snapshot=true in shared /opt/nemesis8/opencode/opencode.json.
+        std::fs::write(
+            shared_dir.join("opencode.json"),
+            serde_json::json!({
+                "theme": "catppuccin",
+                "snapshot": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut def: ProviderDef =
+            toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+        def.provider
+            .env_overrides
+            .insert("OLLAMA_HOST".into(), "http://127.0.0.1:9".into());
+        let cfg = Config {
+            mcp_tools: vec!["hyperia".into()],
+            ..Default::default()
+        };
+
+        {
+            let _env = ScopedEnv::set(&[("CODEX_DEFAULT_MODEL", "ollama/glm-5.4:cloud")]);
+            write_provider_config_with_dirs(&def, &cfg, false, &shared_dir, &isolated_dir)
+                .unwrap();
+        }
+
+        let doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(isolated_dir.join("opencode.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(doc["theme"], "catppuccin");
+        assert_eq!(
+            doc["snapshot"], true,
+            "explicit user snapshot=true override must survive seeding"
+        );
+        assert_eq!(doc["autoupdate"], false);
+        assert_eq!(
+            doc["model"], "ollama/glm-5.4:cloud",
+            "isolated opencode2 config must persist explicit launch model pick"
+        );
+    }
+
+    #[test]
+    fn isolated_session_db_allocates_per_container_clones_on_resume_clears_time_busy_and_prunes_empty_db() {
+        let def: ProviderDef = toml::from_str(include_str!("../providers/opencode2.toml")).unwrap();
+        let spec = &def.provider;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+
+        // 1. Fresh launch for n8-alpha allocates its own container slot DB and prunes if unused.
+        let alpha_empty =
+            prepare_isolated_session_db(spec, home, "n8-alpha", None, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(alpha_empty.env_name, "OPENCODE_DB");
+        assert_eq!(
+            alpha_empty.db_path,
+            home.join(".local/share/opencode/containers/n8-alpha/opencode/opencode.db")
+        );
+        cleanup_empty_isolated_session_db(Some(&alpha_empty), "opencode");
+        assert!(
+            !home
+                .join(".local/share/opencode/containers/n8-alpha")
+                .exists(),
+            "unused container slot must be pruned on exit"
+        );
+
+        // 2. Populate n8-alpha with an active session that crashed mid-turn (`time_busy` set).
+        let alpha = prepare_isolated_session_db(spec, home, "n8-alpha", None, None)
+            .unwrap()
+            .unwrap();
+        {
+            let conn = rusqlite::Connection::open(&alpha.db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, version TEXT,
+                                          time_updated INTEGER, time_created INTEGER,
+                                          resume_attempts INTEGER DEFAULT 0, time_busy INTEGER);
+                 CREATE TABLE session_inbox (id TEXT PRIMARY KEY, session_id TEXT, wake_on_restart INTEGER DEFAULT 0);
+                 INSERT INTO session_v2 VALUES ('ses_crash_resume_abc123', '/workspace/nemesis8', 'work', '2.4.5', 1700000005000, 1700000000000, 2, 1700000004999);
+                 INSERT INTO session_inbox VALUES ('inb_1', 'ses_crash_resume_abc123', 1);",
+            )
+            .unwrap();
+        }
+        // Non-empty DB is preserved on exit.
+        cleanup_empty_isolated_session_db(Some(&alpha), "opencode");
+        assert!(alpha.db_path.is_file());
+
+        // 3. Resuming `ses_crash_resume_abc123` inside a new container `n8-bravo` clones
+        //    alpha's DB into bravo's isolated slot and clears dangling `time_busy` + `wake_on_restart`.
+        let bravo = prepare_isolated_session_db(
+            spec,
+            home,
+            "n8-bravo",
+            Some("ses_crash_resume_abc123"),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            bravo.db_path,
+            home.join(".local/share/opencode/containers/n8-bravo/opencode/opencode.db")
+        );
+        assert!(bravo.db_path.is_file());
+        {
+            let conn = rusqlite::Connection::open(&bravo.db_path).unwrap();
+            let (busy, attempts): (Option<i64>, i64) = conn
+                .query_row(
+                    "SELECT time_busy, resume_attempts FROM session_v2 WHERE id = 'ses_crash_resume_abc123'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(busy, None, "cloned resume DB must clear stale time_busy");
+            assert_eq!(attempts, 0);
+            let wake_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM session_inbox WHERE wake_on_restart != 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(wake_cnt, 0);
+        }
     }
 }
