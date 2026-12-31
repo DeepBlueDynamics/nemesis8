@@ -4,13 +4,13 @@ name: PR / issue notify
 # merges, and when an issue is opened, reopened or closed. Releases already post
 # from the release workflow; this covers PRs and issues.
 #
-# pull_request_target so PRs from forks can post too. It is safe here because
-# this job NEVER checks out or runs PR code — it only reads the event payload.
-# The PR/issue title and branch are untrusted: they reach the message only
-# through jq (never interpolated into the shell), and allowed_mentions blocks
+# Uses pull_request (not pull_request_target, which GitHub blocks by default on
+# public repos). Same-repo PRs receive secrets and post to Discord; fork PRs
+# have no DISCORD_BOT_TOKEN and skip cleanly. Never checks out PR code; title
+# and branch reach the message only through jq, and allowed_mentions blocks
 # @everyone, @here and role/user pings.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, ready_for_review, closed]
   issues:
     types: [opened, reopened, closed]
@@ -22,7 +22,7 @@ jobs:
     # Opened/reopened only when not a draft; ready_for_review covers drafts
     # going live; closed only when actually merged.
     if: >-
-      github.event_name == 'pull_request_target' && (
+      github.event_name == 'pull_request' && (
         (github.event.action == 'closed' && github.event.pull_request.merged) ||
         (github.event.action == 'ready_for_review') ||
         ((github.event.action == 'opened' || github.event.action == 'reopened') && !github.event.pull_request.draft)
