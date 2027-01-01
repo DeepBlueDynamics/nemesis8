@@ -529,6 +529,17 @@ impl Default for Ctx {
     }
 }
 
+/// Two-step permanent session deletion confirmation (GitHub-style):
+/// - `step == 1`: confirm intent (`Continue ⏎` / `y`, or `Esc`/`n` to cancel).
+/// - `step == 2`: type `"delete"` then press `Enter` (or click `[ DELETE ⏎ ]`).
+#[derive(Clone, Debug)]
+struct SessionDeleteConfirm {
+    session: SessionInfo,
+    step: u8,
+    typed: String,
+    hint: Option<String>,
+}
+
 struct State {
     sel: [usize; 2],            // selected row per tab
     tab: usize,                 // 0 = Running, 1 = Sessions
@@ -542,6 +553,8 @@ struct State {
     detail: Option<Detail>,     // detail overlay for the selected row
     confirm_kill: Option<String>, // kill-confirm modal (agent name)
     confirm_delete: Option<String>, // delete-confirm modal (agent name)
+    confirm_delete_session: Option<SessionDeleteConfirm>, // double-confirm session delete modal
+    deleted_session_ids: HashSet<String>, // pruned from `sessions` on next loop tick
     confirm_gateway: Option<GatewayConfirm>, // start/stop gateway confirmation
     needs_config_prompt: bool,  // startup: cwd has no .nemesis8.toml → offer to create one
     pane_focused: bool,         // terminal focus state (CSI ? 1004 h FocusGained/FocusLost)
@@ -734,6 +747,8 @@ pub fn run(
         detail: None,
         confirm_kill: None,
         confirm_delete: None,
+        confirm_delete_session: None,
+        deleted_session_ids: HashSet::new(),
         confirm_gateway: None,
         // Offer to create a config on startup when the cwd has none (a bare `n8`
         // in a fresh dir). Answered once; `y` opens the Tools picker (its Save
@@ -840,6 +855,11 @@ pub fn run(
                         t.sel = t.sel.min(t.rows.len().saturating_sub(1));
                     }
                 }
+            }
+
+            if !st.deleted_session_ids.is_empty() {
+                sessions.retain(|s| !st.deleted_session_ids.contains(&s.id));
+                st.deleted_session_ids.clear();
             }
 
             // Filtered index lists for the active tab.
@@ -957,9 +977,9 @@ pub fn run(
                 }
                 if st.build.is_some() {
                     draw_build(f, area, &st);
+                }
                 if st.storage.is_some() {
                     draw_storage(f, area, &st);
-                }
                 }
                 if st.tools.is_some() {
                     draw_tools(f, area, &st);
@@ -969,6 +989,9 @@ pub fn run(
                 }
                 if st.confirm_kill.is_some() || st.confirm_delete.is_some() || st.confirm_gateway.is_some() {
                     draw_confirm(f, area, &st);
+                }
+                if st.confirm_delete_session.is_some() {
+                    draw_session_delete_confirm(f, area, &st);
                 }
                 if st.needs_config_prompt {
                     draw_config_prompt(f, area);
@@ -1979,6 +2002,289 @@ fn draw_confirm(f: &mut ratatui::Frame, area: Rect, st: &State) {
         Paragraph::new(Span::styled(" Cancel Esc ", Style::default().fg(Color::Yellow))),
         cb,
     );
+}
+
+/// Geometry for the two-step permanent session deletion dialog:
+/// `(frame, primary_button, cancel_button)`.
+fn session_delete_rects(area: Rect) -> (Rect, Rect, Rect) {
+    let fr = centered(area, 58.min(area.width.saturating_sub(2)), 11);
+    let bx = fr.x + 3;
+    let by = fr.y + fr.height.saturating_sub(2);
+    (fr, Rect::new(bx, by, 14, 1), Rect::new(bx + 17, by, 14, 1))
+}
+
+fn short_session_id(id: &str) -> String {
+    id.chars().take(12).collect()
+}
+
+/// Two-step permanent session deletion dialog (GitHub-style):
+/// - Step 1/2: shows session metadata & warns that deletion cannot be undone.
+/// - Step 2/2: requires typing `"delete"` before enabling `[ DELETE ⏎ ]`.
+fn draw_session_delete_confirm(f: &mut ratatui::Frame, area: Rect, st: &State) {
+    let Some(dlg) = st.confirm_delete_session.as_ref() else {
+        return;
+    };
+    let (fr, pb, cb) = session_delete_rects(area);
+    let short_id = short_session_id(&dlg.session.id);
+    let prov = dlg.session.provider.as_deref().unwrap_or("unknown");
+    let ws = crate::session::display_workspace(dlg.session.workspace.as_deref());
+    let size = crate::session::format_size(dlg.session.size_bytes);
+
+    f.render_widget(Clear, fr);
+
+    if dlg.step <= 1 {
+        f.render_widget(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title("  Delete session data? (1/2)  "),
+            fr,
+        );
+        let lines = vec![
+            Line::from(Span::styled(
+                format!(" {short_id} · {prov} · {ws} ({size}) "),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                " Permanently delete this session's saved data from disk? ",
+                Style::default().fg(Color::White),
+            )),
+            Line::from(Span::styled(
+                " This CANNOT be undone — transcript & history will be erased. ",
+                Style::default().fg(Color::Red),
+            )),
+        ];
+        f.render_widget(
+            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
+            Rect::new(
+                fr.x + 2,
+                fr.y + 2,
+                fr.width.saturating_sub(4),
+                fr.height.saturating_sub(5),
+            ),
+        );
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                " Continue ⏎ ",
+                Style::default()
+                    .bg(Color::Yellow)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            pb,
+        );
+    } else {
+        let ready = dlg.typed.trim().eq_ignore_ascii_case("delete");
+        f.render_widget(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+                .title("  CONFIRM PERMANENT DELETE (2/2)  "),
+            fr,
+        );
+        let input_style = if ready {
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        };
+        let mut lines = vec![
+            Line::from(Span::styled(
+                format!(" {short_id} · {prov} · {ws} "),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                " Type 'delete' then press Enter to erase forever: ",
+                Style::default().fg(Color::White),
+            )),
+            Line::from(vec![
+                Span::styled(" > ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{}█", dlg.typed), input_style),
+            ]),
+        ];
+        if let Some(hint) = dlg.hint.as_deref() {
+            lines.push(Line::from(Span::styled(
+                format!(" {hint} "),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        f.render_widget(
+            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
+            Rect::new(
+                fr.x + 2,
+                fr.y + 2,
+                fr.width.saturating_sub(4),
+                fr.height.saturating_sub(5),
+            ),
+        );
+        let del_style = if ready {
+            Style::default()
+                .bg(Color::Red)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(Color::Indexed(238)).fg(Color::DarkGray)
+        };
+        f.render_widget(Paragraph::new(Span::styled("  DELETE ⏎  ", del_style)), pb);
+    }
+
+    f.render_widget(
+        Paragraph::new(Span::styled(" Cancel Esc ", Style::default().fg(Color::Yellow))),
+        cb,
+    );
+}
+
+fn open_session_delete_confirm(st: &mut State, sessions: &[SessionInfo], sess_idx: &[usize]) {
+    let Some(&i) = sess_idx.get(st.sel[1]) else {
+        return;
+    };
+    let s = &sessions[i];
+    if let Some(host) = s.host.as_deref() {
+        st.status = format!("cannot delete remote session on {host} from here");
+        return;
+    }
+    st.confirm_delete_session = Some(SessionDeleteConfirm {
+        session: s.clone(),
+        step: 1,
+        typed: String::new(),
+        hint: None,
+    });
+}
+
+fn execute_session_delete_with(
+    st: &mut State,
+    session: &SessionInfo,
+    delete_fn: impl FnOnce(&SessionInfo) -> Result<crate::session::DeleteSessionReport>,
+) {
+    let short_id = short_session_id(&session.id);
+    match delete_fn(session) {
+        Ok(rep) => {
+            st.deleted_session_ids.insert(session.id.clone());
+            st.detail = None;
+            st.status = if rep.removed_db_rows > 0 {
+                format!(
+                    "deleted session {short_id} ({} db row(s))",
+                    rep.removed_db_rows
+                )
+            } else {
+                format!(
+                    "deleted session {short_id} ({})",
+                    crate::session::format_size(rep.freed_bytes)
+                )
+            };
+        }
+        Err(e) => {
+            st.status = format!("delete session {short_id} failed: {e}");
+        }
+    }
+}
+
+fn handle_session_delete_key(st: &mut State, code: KeyCode, mods: KeyModifiers) -> Option<Flow> {
+    handle_session_delete_key_with(st, code, mods, crate::session::delete_session)
+}
+
+fn handle_session_delete_key_with(
+    st: &mut State,
+    code: KeyCode,
+    mods: KeyModifiers,
+    delete_fn: impl FnOnce(&SessionInfo) -> Result<crate::session::DeleteSessionReport>,
+) -> Option<Flow> {
+    let step = st.confirm_delete_session.as_ref()?.step;
+    if step <= 1 {
+        match code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                if let Some(d) = st.confirm_delete_session.as_mut() {
+                    d.step = 2;
+                    d.typed.clear();
+                    d.hint = None;
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') | KeyCode::Char('N') => {
+                st.confirm_delete_session = None;
+            }
+            _ => {}
+        }
+        return Some(Flow::Continue);
+    }
+
+    // Step 2: GitHub-style confirmation — user must type "delete" + Enter.
+    match code {
+        KeyCode::Esc => {
+            st.confirm_delete_session = None;
+        }
+        KeyCode::Backspace => {
+            if let Some(d) = st.confirm_delete_session.as_mut() {
+                d.typed.pop();
+                d.hint = None;
+            }
+        }
+        KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT) => {
+            if let Some(d) = st.confirm_delete_session.as_mut() {
+                if d.typed.len() < 24 {
+                    d.typed.push(c);
+                    d.hint = None;
+                }
+            }
+        }
+        KeyCode::Enter => {
+            let ready = st
+                .confirm_delete_session
+                .as_ref()
+                .is_some_and(|d| d.typed.trim().eq_ignore_ascii_case("delete"));
+            if ready {
+                let session = st.confirm_delete_session.take().unwrap().session;
+                execute_session_delete_with(st, &session, delete_fn);
+            } else if let Some(d) = st.confirm_delete_session.as_mut() {
+                d.hint = Some("Type 'delete' to confirm permanent deletion.".to_string());
+            }
+        }
+        _ => {}
+    }
+    Some(Flow::Continue)
+}
+
+fn handle_session_delete_mouse(
+    st: &mut State,
+    m: event::MouseEvent,
+    area: Rect,
+) -> Option<Flow> {
+    handle_session_delete_mouse_with(st, m, area, crate::session::delete_session)
+}
+
+fn handle_session_delete_mouse_with(
+    st: &mut State,
+    m: event::MouseEvent,
+    area: Rect,
+    delete_fn: impl FnOnce(&SessionInfo) -> Result<crate::session::DeleteSessionReport>,
+) -> Option<Flow> {
+    let step = st.confirm_delete_session.as_ref()?.step;
+    if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+        let (fr, pb, cb) = session_delete_rects(area);
+        let (col, row) = (m.column, m.row);
+        if hit(pb, col, row) {
+            if step <= 1 {
+                if let Some(d) = st.confirm_delete_session.as_mut() {
+                    d.step = 2;
+                    d.typed.clear();
+                    d.hint = None;
+                }
+            } else {
+                let ready = st
+                    .confirm_delete_session
+                    .as_ref()
+                    .is_some_and(|d| d.typed.trim().eq_ignore_ascii_case("delete"));
+                if ready {
+                    let session = st.confirm_delete_session.take().unwrap().session;
+                    execute_session_delete_with(st, &session, delete_fn);
+                } else if let Some(d) = st.confirm_delete_session.as_mut() {
+                    d.hint = Some("Type 'delete' first, then click DELETE.".to_string());
+                }
+            }
+        } else if hit(cb, col, row) || !hit(fr, col, row) {
+            st.confirm_delete_session = None;
+        }
+    }
+    Some(Flow::Continue)
 }
 
 /// Startup prompt shown when the cwd has no `.nemesis8.toml`. `y` opens the Tools
@@ -4762,6 +5068,10 @@ fn on_key(
         }
         return Some(Flow::Continue);
     }
+    // Double-confirm permanent session deletion modal swallows everything.
+    if st.confirm_delete_session.is_some() {
+        return handle_session_delete_key(st, code, mods);
+    }
     // Delete-confirm modal swallows everything until answered
     if let Some(name) = st.confirm_delete.clone() {
         match code {
@@ -5240,6 +5550,9 @@ fn on_key(
                     st.confirm_delete = Some(running[i].name.clone());
                 }
             }
+            KeyCode::Char('d') if st.tab == 1 => {
+                open_session_delete_confirm(st, sessions, sess_idx);
+            }
             KeyCode::Char('a') | KeyCode::Enter => {
                 return Some(activate(st, running, run_idx, sessions, sess_idx, false))
             }
@@ -5334,6 +5647,9 @@ fn on_key(
             if let Some(&i) = run_idx.get(st.sel[0]) {
                 st.confirm_delete = Some(running[i].name.clone());
             }
+        }
+        KeyCode::Char('d') if st.tab == 1 => {
+            open_session_delete_confirm(st, sessions, sess_idx);
         }
         KeyCode::Char('l') if st.tab == 0 => open_detail(st, ctx, running, run_idx, 2),
         KeyCode::Char('r') => {
@@ -5578,6 +5894,10 @@ fn on_mouse(
             }
         }
         return Some(Flow::Continue);
+    }
+    // Double-confirm permanent session deletion modal grabs the mouse first.
+    if st.confirm_delete_session.is_some() {
+        return handle_session_delete_mouse(st, m, area);
     }
     // Delete-confirm modal grabs the mouse first.
     if let Some(name) = st.confirm_delete.clone() {
@@ -6157,6 +6477,8 @@ mod tests {
             detail: None,
             confirm_kill: None,
             confirm_delete: None,
+            confirm_delete_session: None,
+            deleted_session_ids: HashSet::new(),
             confirm_gateway: None,
             needs_config_prompt: false,
             pane_focused: true,
@@ -6766,6 +7088,8 @@ mod storage_modal_tests {
             detail: None,
             confirm_kill: None,
             confirm_delete: None,
+            confirm_delete_session: None,
+            deleted_session_ids: HashSet::new(),
             confirm_gateway: None,
             needs_config_prompt: false,
             pin_sel: None,
@@ -6789,6 +7113,8 @@ mod storage_modal_tests {
             remote_status: Vec::new(),
             agent_hosts: HashMap::new(),
             sess_click_map: Vec::new(),
+            pane_focused: true,
+            just_focused_at: None,
             storage: None,
             disk_telemetry: Some(DiskTelemetry {
                 runtime: "docker".to_string(),
@@ -6886,5 +7212,192 @@ mod storage_modal_tests {
             }
             _ => panic!("expected Outcome::Cleanup"),
         }
+    }
+}
+
+#[cfg(test)]
+mod session_delete_tui_tests {
+    use super::*;
+
+    fn mk_state() -> State {
+        let mut st = State {
+            tab: 1,
+            sel: [0, 0],
+            tstate: [TableState::default(), TableState::default()],
+            query: String::new(),
+            filtering: false,
+            menu_open: None,
+            menu_sel: 0,
+            status: String::new(),
+            menu_x: Vec::new(),
+            detail: None,
+            confirm_kill: None,
+            confirm_delete: None,
+            confirm_delete_session: None,
+            deleted_session_ids: HashSet::new(),
+            confirm_gateway: None,
+            needs_config_prompt: false,
+            pane_focused: true,
+            just_focused_at: None,
+            pin_sel: None,
+            help: None,
+            modal: None,
+            providers: Vec::new(),
+            app_names: Vec::new(),
+            models: None,
+            dflt_provider: 0,
+            dflt_model: String::new(),
+            dflt_danger: false,
+            tools: None,
+            config: None,
+            build: None,
+            avail_tools: Vec::new(),
+            cwd_config: PathBuf::from("/tmp/n8-del-test/.nemesis8.toml"),
+            provider_hints: HashMap::new(),
+            gateway_port: 9801,
+            gateway_status: String::new(),
+            remotes: Vec::new(),
+            remote_status: Vec::new(),
+            agent_hosts: HashMap::new(),
+            sess_click_map: Vec::new(),
+            storage: None,
+            disk_telemetry: None,
+            cleanup_config: crate::config::CleanupConfig::default(),
+            last_disk_badge: std::cell::Cell::new(Rect::default()),
+        };
+        st.tab = 1;
+        st
+    }
+
+    fn mk_session(id: &str, host: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            id: id.to_string(),
+            path: format!("/tmp/{id}.jsonl"),
+            created: Some("2026-12-30T10:00:00Z".into()),
+            modified: Some("2026-12-30T11:00:00Z".into()),
+            size_bytes: 2048,
+            line_count: 10,
+            workspace: Some("/workspace/skiff".into()),
+            provider: Some("codex".into()),
+            host: host.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn tui_double_confirm_requires_step1_and_typing_delete_on_step2() {
+        let mut st = mk_state();
+        let sessions = vec![mk_session("019c7d80-f629-7452-b38c-ac4ab228d44d", None)];
+        open_session_delete_confirm(&mut st, &sessions, &[0]);
+        assert_eq!(st.confirm_delete_session.as_ref().unwrap().step, 1);
+
+        let mut deleted_calls = 0usize;
+        let noop_del = |s: &SessionInfo| {
+            Ok(crate::session::DeleteSessionReport {
+                id: s.id.clone(),
+                provider: s.provider.clone(),
+                removed_paths: vec![s.path.clone()],
+                removed_db_rows: 0,
+                freed_bytes: 2048,
+            })
+        };
+
+        // Step 1: Enter advances to Step 2 without deleting.
+        handle_session_delete_key_with(&mut st, KeyCode::Enter, KeyModifiers::NONE, |s| {
+            deleted_calls += 1;
+            noop_del(s)
+        });
+        assert_eq!(deleted_calls, 0);
+        assert_eq!(st.confirm_delete_session.as_ref().unwrap().step, 2);
+
+        // Step 2: Enter with empty or partial text ("del") MUST NOT delete.
+        handle_session_delete_key_with(&mut st, KeyCode::Enter, KeyModifiers::NONE, |s| {
+            deleted_calls += 1;
+            noop_del(s)
+        });
+        assert_eq!(deleted_calls, 0);
+        assert!(st.confirm_delete_session.as_ref().unwrap().hint.is_some());
+
+        for c in "delx".chars() {
+            handle_session_delete_key_with(&mut st, KeyCode::Char(c), KeyModifiers::NONE, noop_del);
+        }
+        handle_session_delete_key_with(&mut st, KeyCode::Backspace, KeyModifiers::NONE, noop_del);
+        handle_session_delete_key_with(&mut st, KeyCode::Enter, KeyModifiers::NONE, |s| {
+            deleted_calls += 1;
+            noop_del(s)
+        });
+        assert_eq!(deleted_calls, 0, "partial 'del' must not delete");
+
+        // Finish typing "ete" → "delete", then press Enter → executes deletion!
+        for c in "ete".chars() {
+            handle_session_delete_key_with(&mut st, KeyCode::Char(c), KeyModifiers::NONE, noop_del);
+        }
+        assert_eq!(st.confirm_delete_session.as_ref().unwrap().typed, "delete");
+        handle_session_delete_key_with(&mut st, KeyCode::Enter, KeyModifiers::NONE, |s| {
+            deleted_calls += 1;
+            noop_del(s)
+        });
+        assert_eq!(deleted_calls, 1);
+        assert!(st.confirm_delete_session.is_none());
+        assert!(st.deleted_session_ids.contains("019c7d80-f629-7452-b38c-ac4ab228d44d"));
+        assert!(st.status.contains("deleted session"));
+    }
+
+    #[test]
+    fn tui_session_delete_refuses_remote_and_cancels_cleanly_on_esc_and_mouse() {
+        let mut st = mk_state();
+        let remote = vec![mk_session("rem-1", Some("nemesis"))];
+        open_session_delete_confirm(&mut st, &remote, &[0]);
+        assert!(st.confirm_delete_session.is_none());
+        assert!(st.status.contains("remote"));
+
+        let local = vec![mk_session("loc-1", None)];
+        open_session_delete_confirm(&mut st, &local, &[0]);
+        // Step 1 mouse click on Continue advances to Step 2
+        let area = Rect::new(0, 0, 100, 30);
+        let (_fr, pb, cb) = session_delete_rects(area);
+        let click = |r: Rect| event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x + 1,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        let mut calls = 0usize;
+        handle_session_delete_mouse_with(&mut st, click(pb), area, |s| {
+            calls += 1;
+            Ok(crate::session::DeleteSessionReport {
+                id: s.id.clone(),
+                provider: None,
+                removed_paths: vec![],
+                removed_db_rows: 0,
+                freed_bytes: 0,
+            })
+        });
+        assert_eq!(calls, 0);
+        assert_eq!(st.confirm_delete_session.as_ref().unwrap().step, 2);
+
+        // Clicking DELETE on Step 2 before typing "delete" does NOT delete.
+        handle_session_delete_mouse_with(&mut st, click(pb), area, |s| {
+            calls += 1;
+            Ok(crate::session::DeleteSessionReport {
+                id: s.id.clone(),
+                provider: None,
+                removed_paths: vec![],
+                removed_db_rows: 0,
+                freed_bytes: 0,
+            })
+        });
+        assert_eq!(calls, 0);
+        assert!(st.confirm_delete_session.is_some());
+
+        // Clicking Cancel dismisses cleanly.
+        handle_session_delete_mouse_with(&mut st, click(cb), area, |_| unreachable!());
+        assert!(st.confirm_delete_session.is_none());
+
+        // Esc also cancels on Step 2.
+        open_session_delete_confirm(&mut st, &local, &[0]);
+        handle_session_delete_key_with(&mut st, KeyCode::Char('y'), KeyModifiers::NONE, |_| unreachable!());
+        assert_eq!(st.confirm_delete_session.as_ref().unwrap().step, 2);
+        handle_session_delete_key_with(&mut st, KeyCode::Esc, KeyModifiers::NONE, |_| unreachable!());
+        assert!(st.confirm_delete_session.is_none());
     }
 }

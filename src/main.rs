@@ -382,7 +382,10 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
-        Command::Sessions { query, json } => {
+        Command::Sessions { action, query, json } => {
+            if let Some(nemesis8::cli::SessionsAction::Delete { id }) = action {
+                return run_delete_session_cli(&config, id);
+            }
             // 1. Local sessions from host filesystem
             let dirs = resolve_session_dirs(&config);
             let dir_refs: Vec<&str> = dirs.iter().map(|s| s.as_str()).collect();
@@ -1338,7 +1341,10 @@ async fn run_remote(
             println!("{output}");
         }
 
-        Command::Sessions { query, json } => {
+        Command::Sessions { action, query, json } => {
+            if action.is_some() {
+                anyhow::bail!("deleting sessions is only supported on local sessions, not --remote");
+            }
             let mut sessions = client.list_sessions().await?;
             if let Some(q) = &query {
                 let q = q.to_lowercase();
@@ -6249,5 +6255,146 @@ mod ergo_host_catalog_tests {
         restore("AWS_BEARER_TOKEN_BEDROCK", prev_tok);
         restore("AWS_REGION", prev_reg);
         restore("AWS_BEDROCK_REGION", prev_br_reg);
+    }
+}
+
+/// Interactive double confirmation for permanently deleting a local session via CLI:
+/// 1) `[1/2] ... [y/N]:` must be answered `y` / `yes`.
+/// 2) `[2/2] ... Type 'delete' to confirm:` must match `delete` (GitHub-style).
+fn confirm_session_delete_interactive<R: std::io::BufRead, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    target: &session::SessionInfo,
+) -> Result<bool> {
+    let prov = target.provider.as_deref().unwrap_or("unknown");
+    let ws = session::display_workspace(target.workspace.as_deref());
+    let modified = target.modified.as_deref().unwrap_or("unknown");
+    let size = session::format_size(target.size_bytes);
+
+    writeln!(writer, "Session to permanently delete:")?;
+    writeln!(writer, "  ID:        {}", target.id)?;
+    writeln!(writer, "  Provider:  {prov}")?;
+    writeln!(writer, "  Workspace: {ws}")?;
+    writeln!(writer, "  Modified:  {modified}")?;
+    writeln!(writer, "  Size:      {size}")?;
+    writeln!(writer, "  Path:      {}", target.path)?;
+    writeln!(writer)?;
+    write!(
+        writer,
+        "[1/2] Permanently delete this session's data from disk? [y/N]: "
+    )?;
+    writer.flush()?;
+
+    let mut line1 = String::new();
+    if reader.read_line(&mut line1)? == 0 {
+        return Ok(false);
+    }
+    let ans1 = line1.trim().to_ascii_lowercase();
+    if ans1 != "y" && ans1 != "yes" {
+        return Ok(false);
+    }
+
+    write!(
+        writer,
+        "[2/2] This CANNOT be undone. Type 'delete' to permanently erase session {}: ",
+        target.id
+    )?;
+    writer.flush()?;
+
+    let mut line2 = String::new();
+    if reader.read_line(&mut line2)? == 0 {
+        return Ok(false);
+    }
+    Ok(line2.trim().eq_ignore_ascii_case("delete"))
+}
+
+fn run_delete_session_cli(config: &Config, id: &str) -> Result<()> {
+    use std::io::IsTerminal;
+
+    let dirs = resolve_session_dirs(config);
+    let dir_refs: Vec<&str> = dirs.iter().map(|s| s.as_str()).collect();
+    let mut sessions = session::list_sessions(&dir_refs)?;
+    let dir_to_provider = provider_dir_map();
+    session::annotate_providers(&mut sessions, &dir_to_provider);
+
+    let target = session::find_session_unique(id, &sessions)?;
+
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!(
+            "refusing to delete session '{}' without an interactive terminal for double confirmation",
+            target.id
+        );
+    }
+
+    let stdin = std::io::stdin();
+    let mut stderr = std::io::stderr();
+    if !confirm_session_delete_interactive(&mut stdin.lock(), &mut stderr, &target)? {
+        println!("Cancelled. Session '{}' was NOT deleted.", target.id);
+        return Ok(());
+    }
+
+    let report = session::delete_session(&target)?;
+    if report.removed_db_rows > 0 {
+        println!(
+            "Deleted session {} ({} database row(s) removed).",
+            report.id, report.removed_db_rows
+        );
+    } else {
+        println!(
+            "Deleted session {} ({} freed, {} path(s) removed).",
+            report.id,
+            session::format_size(report.freed_bytes),
+            report.removed_paths.len()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod session_delete_cli_tests {
+    use super::*;
+
+    fn sample_session() -> session::SessionInfo {
+        session::SessionInfo {
+            id: "019c7d80-f629-7452-b38c-ac4ab228d44d".to_string(),
+            path: "/opt/nemesis8/.codex/sessions/rollout.jsonl".to_string(),
+            created: Some("2026-12-30T10:00:00Z".to_string()),
+            modified: Some("2026-12-30T11:00:00Z".to_string()),
+            size_bytes: 4096,
+            line_count: 25,
+            workspace: Some("/workspace/skiff".to_string()),
+            provider: Some("codex".to_string()),
+            host: None,
+        }
+    }
+
+    #[test]
+    fn cli_double_confirm_requires_yes_then_exact_delete() {
+        let s = sample_session();
+
+        // Step 1 declined → aborts immediately without showing [2/2]
+        let mut out = Vec::new();
+        let ok = confirm_session_delete_interactive(&mut std::io::Cursor::new("n\ndelete\n"), &mut out, &s).unwrap();
+        assert!(!ok);
+        let prompt_text = String::from_utf8(out).unwrap();
+        assert!(prompt_text.contains("[1/2]"));
+        assert!(!prompt_text.contains("[2/2]"));
+
+        // Step 1 accepted, step 2 wrong word ("yes" / "del" / empty) → aborts
+        for bad in ["yes\n", "del\n", "\n", "delete it\n"] {
+            let mut out = Vec::new();
+            let input = format!("y\n{bad}");
+            let ok = confirm_session_delete_interactive(&mut std::io::Cursor::new(input), &mut out, &s).unwrap();
+            assert!(!ok, "input {bad:?} must not confirm deletion");
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("[2/2]"));
+        }
+
+        // Step 1 accepted + step 2 "delete" (case-insensitive) → confirmed
+        for good in ["y\ndelete\n", "yes\nDELETE\n", "Y\n  delete  \n"] {
+            let mut out = Vec::new();
+            let ok = confirm_session_delete_interactive(&mut std::io::Cursor::new(good), &mut out, &s).unwrap();
+            assert!(ok, "input {good:?} should confirm deletion");
+        }
     }
 }

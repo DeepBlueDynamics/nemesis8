@@ -1896,3 +1896,482 @@ mod workspace_probe_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Summary of permanently deleted session data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteSessionReport {
+    pub id: String,
+    pub provider: Option<String>,
+    pub removed_paths: Vec<String>,
+    pub removed_db_rows: usize,
+    pub freed_bytes: u64,
+}
+
+/// Resolve a session ID strictly for destructive operations:
+/// - Exact ID match wins immediately.
+/// - Unique prefix or suffix match succeeds.
+/// - Ambiguous prefix/suffix matches return an error listing the colliding IDs
+///   so a destructive command can never silently delete the wrong session.
+pub fn find_session_unique(id: &str, sessions: &[SessionInfo]) -> Result<SessionInfo> {
+    let query = id.trim();
+    if query.is_empty() {
+        anyhow::bail!("session ID cannot be empty");
+    }
+    if let Some(exact) = sessions.iter().find(|s| s.id == query) {
+        return Ok(exact.clone());
+    }
+    let needle = query.to_lowercase();
+    let prefix: Vec<&SessionInfo> = sessions
+        .iter()
+        .filter(|s| s.id.to_lowercase().starts_with(&needle))
+        .collect();
+    if prefix.len() == 1 {
+        return Ok(prefix[0].clone());
+    }
+    if prefix.len() > 1 {
+        let preview: Vec<&str> = prefix.iter().take(5).map(|s| s.id.as_str()).collect();
+        anyhow::bail!(
+            "ambiguous session ID prefix '{}' matches {} sessions ({}{}); specify more characters",
+            query,
+            prefix.len(),
+            preview.join(", "),
+            if prefix.len() > 5 { ", …" } else { "" }
+        );
+    }
+    let suffix: Vec<&SessionInfo> = sessions
+        .iter()
+        .filter(|s| s.id.to_lowercase().ends_with(&needle))
+        .collect();
+    match suffix.len() {
+        0 => anyhow::bail!("no local session found matching '{query}'"),
+        1 => Ok(suffix[0].clone()),
+        n => {
+            let preview: Vec<&str> = suffix.iter().take(5).map(|s| s.id.as_str()).collect();
+            anyhow::bail!(
+                "ambiguous session ID suffix '{}' matches {} sessions ({}{}); specify more characters",
+                query,
+                n,
+                preview.join(", "),
+                if n > 5 { ", …" } else { "" }
+            );
+        }
+    }
+}
+
+/// Permanently delete a local session's on-disk data (file, per-session UUID
+/// directory, provider SQLite rows, companion probe directories, workspace
+/// index entry, and workspace marker). Refuses remote sessions and refuses
+/// paths outside `data_home`.
+pub fn delete_session(session: &SessionInfo) -> Result<DeleteSessionReport> {
+    delete_session_at(session, &crate::paths::data_home(), &workspace_index_path())
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for entry in rd.flatten() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+fn remove_session_workspace_at(index_path: &Path, session_id: &str) {
+    let Ok(data) = std::fs::read_to_string(index_path) else {
+        return;
+    };
+    let Ok(mut index) = serde_json::from_str::<HashMap<String, String>>(&data) else {
+        return;
+    };
+    if index.remove(session_id).is_some() {
+        if let Ok(json) = serde_json::to_string_pretty(&index) {
+            let _ = std::fs::write(index_path, json);
+        }
+    }
+}
+
+fn delete_sqlite_session(db_path: &Path, reader: &str, session_id: &str) -> Result<usize> {
+    let mut conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("opening session database {}", db_path.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+
+    let tx = conn.transaction()?;
+
+    // Collect every user table that carries a `session_id` column so child rows
+    // (messages, parts, tool calls, etc.) are cleaned up generically without
+    // hardcoding provider-internal schema names.
+    let tables: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+
+    let mut total_rows = 0usize;
+    for tbl in &tables {
+        let escaped = tbl.replace('"', "\"\"");
+        let has_session_id = {
+            let mut stmt = tx.prepare(&format!("PRAGMA table_info(\"{escaped}\")"))?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            cols.filter_map(|r| r.ok()).any(|c| c == "session_id")
+        };
+        if has_session_id {
+            let deleted = tx.execute(
+                &format!("DELETE FROM \"{escaped}\" WHERE session_id = ?1"),
+                [session_id],
+            )?;
+            total_rows += deleted;
+        }
+    }
+
+    let primary_tables: &[&str] = match reader {
+        "opencode" => &["session_v2", "session"],
+        "hermes" => &["sessions"],
+        other => anyhow::bail!("unsupported session_db_reader '{other}' for deletion"),
+    };
+    let mut primary_deleted = 0usize;
+    for tbl in primary_tables {
+        if sqlite_has_table(&tx, tbl)? {
+            let deleted = tx.execute(&format!("DELETE FROM \"{tbl}\" WHERE id = ?1"), [session_id])?;
+            primary_deleted += deleted;
+            total_rows += deleted;
+        }
+    }
+
+    if primary_deleted == 0 {
+        anyhow::bail!(
+            "session '{}' was not found in {}",
+            session_id,
+            db_path.display()
+        );
+    }
+
+    tx.commit()?;
+    Ok(total_rows)
+}
+
+fn companion_probe_dirs(session_file: &Path, session_id: &str) -> Vec<std::path::PathBuf> {
+    let Some(base) = session_file.parent() else {
+        return Vec::new();
+    };
+    let probes: Vec<String> = crate::provider_registry::ProviderRegistry::load()
+        .all()
+        .flat_map(|d| d.provider.hooks.workspace_probes.clone())
+        .collect();
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for template in probes {
+        let Some(pos) = template.find("{id}") else {
+            continue;
+        };
+        let end = pos + "{id}".len();
+        // Only treat `{id}` as a companion per-session DIRECTORY when it is a
+        // complete path component (`.../{id}/...`).
+        let before_ok = pos == 0 || matches!(template.as_bytes()[pos - 1], b'/' | b'\\');
+        let after_ok = end < template.len() && matches!(template.as_bytes()[end], b'/' | b'\\');
+        if !before_ok || !after_ok {
+            continue;
+        }
+        let dir_rel = template[..end].replace("{id}", session_id);
+        let candidate = base.join(&dir_rel);
+        if candidate.is_dir() && seen.insert(candidate.clone()) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn delete_session_at(
+    session: &SessionInfo,
+    data_home: &Path,
+    workspace_index: &Path,
+) -> Result<DeleteSessionReport> {
+    if let Some(host) = session.host.as_deref() {
+        anyhow::bail!("cannot delete remote session on '{host}' from this machine");
+    }
+
+    let path = Path::new(&session.path);
+    let canon_home = std::fs::canonicalize(data_home)
+        .with_context(|| format!("resolving data home {}", data_home.display()))?;
+    let canon_path = std::fs::canonicalize(path)
+        .with_context(|| format!("session path not found: {}", path.display()))?;
+    if !canon_path.starts_with(&canon_home) {
+        anyhow::bail!(
+            "refusing to delete session path outside {}: {}",
+            canon_home.display(),
+            canon_path.display()
+        );
+    }
+
+    let filename = canon_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let mut removed_paths = Vec::new();
+    let mut removed_db_rows = 0usize;
+    let mut freed_bytes = 0u64;
+
+    // 1. SQLite-backed session store (e.g. opencode.db, hermes state.db)
+    if let Some(decl) = session_layout().dbs.iter().find(|d| {
+        d.file == filename
+            && (d.parent.is_empty()
+                || canon_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| n == d.parent.as_str()))
+    }) {
+        removed_db_rows = delete_sqlite_session(&canon_path, &decl.reader, &session.id)?;
+    } else if session_layout().canonical_files.iter().any(|c| c == filename)
+        && canon_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == session.id && is_uuid_format(n))
+    {
+        // 2. Per-session UUID directory (e.g. grok `<uuid>/chat_history.jsonl`)
+        let session_dir = canon_path.parent().unwrap();
+        if session_dir.starts_with(&canon_home) && session_dir != canon_home {
+            freed_bytes = freed_bytes.saturating_add(dir_size_bytes(session_dir));
+            std::fs::remove_dir_all(session_dir).with_context(|| {
+                format!("removing session directory {}", session_dir.display())
+            })?;
+            removed_paths.push(session_dir.to_string_lossy().to_string());
+        }
+    } else {
+        // 3. Single session file (.jsonl, .pb, .db) + optional WAL/SHM + companion probe dirs
+        freed_bytes = freed_bytes.saturating_add(dir_size_bytes(&canon_path));
+        std::fs::remove_file(&canon_path)
+            .with_context(|| format!("removing session file {}", canon_path.display()))?;
+        removed_paths.push(canon_path.to_string_lossy().to_string());
+
+        if canon_path.extension().is_some_and(|e| e == "db") {
+            let base_str = canon_path.to_string_lossy();
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = std::path::PathBuf::from(format!("{base_str}{suffix}"));
+                if sidecar.is_file() {
+                    freed_bytes = freed_bytes.saturating_add(dir_size_bytes(&sidecar));
+                    if std::fs::remove_file(&sidecar).is_ok() {
+                        removed_paths.push(sidecar.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+
+        for comp_dir in companion_probe_dirs(&canon_path, &session.id) {
+            if let Ok(canon_comp) = std::fs::canonicalize(&comp_dir) {
+                if canon_comp.starts_with(&canon_home)
+                    && canon_comp != canon_home
+                    && canon_comp
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == session.id)
+                {
+                    freed_bytes = freed_bytes.saturating_add(dir_size_bytes(&canon_comp));
+                    if std::fs::remove_dir_all(&canon_comp).is_ok() {
+                        removed_paths.push(canon_comp.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Clean up workspace index & marker
+    remove_session_workspace_at(workspace_index, &session.id);
+    let safe_id: String = session
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if !safe_id.is_empty() {
+        let marker = canon_home.join(".n8").join("session-workspaces").join(safe_id);
+        if marker.is_file() {
+            let _ = std::fs::remove_file(&marker);
+        }
+    }
+
+    Ok(DeleteSessionReport {
+        id: session.id.clone(),
+        provider: session.provider.clone(),
+        removed_paths,
+        removed_db_rows,
+        freed_bytes,
+    })
+}
+
+#[cfg(test)]
+mod delete_session_tests {
+    use super::*;
+
+    fn mk_info(id: &str, path: &Path, provider: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.to_string(),
+            path: path.to_string_lossy().to_string(),
+            created: None,
+            modified: None,
+            size_bytes: 0,
+            line_count: 0,
+            workspace: Some("/workspace/proj".to_string()),
+            provider: Some(provider.to_string()),
+            host: None,
+        }
+    }
+
+    #[test]
+    fn delete_jsonl_file_removes_file_index_and_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join(".codex").join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let id = "019c7d80-f629-7452-b38c-ac4ab228d44d";
+        let file = sessions_dir.join(format!("rollout-2026-02-21-{id}.jsonl"));
+        std::fs::write(&file, b"{\"hello\":\"world\"}\n").unwrap();
+
+        let idx = tmp.path().join("session-workspaces.json");
+        std::fs::write(
+            &idx,
+            format!("{{\"{id}\":\"/proj\",\"other-id\":\"/other\"}}"),
+        )
+        .unwrap();
+        write_workspace_marker(tmp.path(), id, "/workspace/proj");
+
+        let report = delete_session_at(&mk_info(id, &file, "codex"), tmp.path(), &idx).unwrap();
+        assert!(!file.exists());
+        assert_eq!(report.removed_paths.len(), 1);
+        assert!(report.freed_bytes > 0);
+        assert!(!tmp.path().join(".n8").join("session-workspaces").join(id).exists());
+
+        let remaining: HashMap<String, String> =
+            serde_json::from_str(&std::fs::read_to_string(&idx).unwrap()).unwrap();
+        assert!(!remaining.contains_key(id));
+        assert_eq!(remaining.get("other-id").map(String::as_str), Some("/other"));
+    }
+
+    #[test]
+    fn delete_canonical_uuid_dir_and_antigravity_companion_brain_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let idx = tmp.path().join("session-workspaces.json");
+
+        // Grok canonical file inside <uuid>/
+        let grok_id = "019ffbd5-53f1-7ab1-8b38-58ead63a8c55";
+        let grok_dir = tmp.path().join(".grok").join("sessions").join(grok_id);
+        std::fs::create_dir_all(&grok_dir).unwrap();
+        let chat = grok_dir.join("chat_history.jsonl");
+        std::fs::write(&chat, b"{}\n").unwrap();
+        std::fs::write(grok_dir.join("meta.json"), b"{}").unwrap();
+
+        let grok_rep = delete_session_at(&mk_info(grok_id, &chat, "grok"), tmp.path(), &idx).unwrap();
+        assert!(!grok_dir.exists(), "entire UUID dir should be removed");
+        assert!(grok_rep.freed_bytes > 0);
+
+        // Antigravity .db + -wal + ../brain/<id>/
+        let agy_id = "0f648440-1bde-46a5-8755-b45ad7ee6910";
+        let conv = tmp.path().join(".gemini").join("antigravity-cli").join("conversations");
+        let brain = tmp.path().join(".gemini").join("antigravity-cli").join("brain").join(agy_id);
+        std::fs::create_dir_all(&conv).unwrap();
+        std::fs::create_dir_all(brain.join(".system_generated")).unwrap();
+        let db = conv.join(format!("{agy_id}.db"));
+        let wal = conv.join(format!("{agy_id}.db-wal"));
+        std::fs::write(&db, b"dbbytes").unwrap();
+        std::fs::write(&wal, b"walbytes").unwrap();
+        std::fs::write(brain.join(".system_generated").join("transcript.jsonl"), b"hi").unwrap();
+
+        let agy_rep = delete_session_at(&mk_info(agy_id, &db, "antigravity"), tmp.path(), &idx).unwrap();
+        assert!(!db.exists());
+        assert!(!wal.exists());
+        assert!(!brain.exists(), "companion brain/<id> dir should be removed");
+        assert!(agy_rep.removed_paths.len() >= 3);
+    }
+
+    #[test]
+    fn delete_sqlite_opencode_and_hermes_preserves_other_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let idx = tmp.path().join("session-workspaces.json");
+
+        // OpenCode DB with session_v2 + session + message child table
+        let oc_dir = tmp.path().join(".local").join("share").join("opencode");
+        std::fs::create_dir_all(&oc_dir).unwrap();
+        let oc_db = oc_dir.join("opencode.db");
+        {
+            let conn = rusqlite::Connection::open(&oc_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, version TEXT, time_updated INTEGER, time_created INTEGER);
+                 CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, version TEXT, time_updated INTEGER, time_created INTEGER);
+                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, body TEXT);
+                 INSERT INTO session_v2 VALUES ('ses_del', '/workspace/a', '2.4.3', 100, 100);
+                 INSERT INTO session_v2 VALUES ('ses_keep', '/workspace/a', '2.4.3', 200, 200);
+                 INSERT INTO session VALUES ('ses_del', '/workspace/a', '1.0', 100, 100);
+                 INSERT INTO message VALUES ('m1', 'ses_del', 'bye');
+                 INSERT INTO message VALUES ('m2', 'ses_keep', 'stay');",
+            )
+            .unwrap();
+        }
+        let rep = delete_session_at(&mk_info("ses_del", &oc_db, "opencode2"), tmp.path(), &idx).unwrap();
+        assert!(rep.removed_db_rows >= 3, "rows={}", rep.removed_db_rows);
+        assert!(oc_db.is_file(), "shared sqlite DB must NOT be deleted");
+        let conn = rusqlite::Connection::open(&oc_db).unwrap();
+        let rem_v2: i64 = conn.query_row("SELECT COUNT(*) FROM session_v2", [], |r| r.get(0)).unwrap();
+        let rem_msg: i64 = conn.query_row("SELECT COUNT(*) FROM message", [], |r| r.get(0)).unwrap();
+        assert_eq!(rem_v2, 1);
+        assert_eq!(rem_msg, 1);
+
+        // Hermes DB
+        let h_dir = tmp.path().join(".hermes");
+        std::fs::create_dir_all(&h_dir).unwrap();
+        let h_db = h_dir.join("state.db");
+        {
+            let conn = rusqlite::Connection::open(&h_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, started_at REAL, ended_at REAL, message_count INTEGER, archived INTEGER DEFAULT 0);
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, content TEXT);
+                 INSERT INTO sessions VALUES ('h_del', '/workspace/a', 't', 1.0, 2.0, 1, 0);
+                 INSERT INTO sessions VALUES ('h_keep', '/workspace/a', 't', 1.0, 2.0, 1, 0);
+                 INSERT INTO messages VALUES (1, 'h_del', 'bye');
+                 INSERT INTO messages VALUES (2, 'h_keep', 'stay');",
+            )
+            .unwrap();
+        }
+        let hrep = delete_session_at(&mk_info("h_del", &h_db, "hermes"), tmp.path(), &idx).unwrap();
+        assert_eq!(hrep.removed_db_rows, 2);
+        let hconn = rusqlite::Connection::open(&h_db).unwrap();
+        let hrem: i64 = hconn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(hrem, 1);
+    }
+
+    #[test]
+    fn delete_refuses_remote_and_outside_data_home_and_ambiguous_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let outside = other.path().join("outside.jsonl");
+        std::fs::write(&outside, b"safe").unwrap();
+        let idx = tmp.path().join("session-workspaces.json");
+
+        // Refuses path outside data_home
+        let err = delete_session_at(&mk_info("s1", &outside, "codex"), tmp.path(), &idx).unwrap_err();
+        assert!(err.to_string().contains("outside"), "{err}");
+        assert!(outside.exists());
+
+        // Refuses remote session
+        let mut remote = mk_info("s1", &outside, "codex");
+        remote.host = Some("nemesis".to_string());
+        let rerr = delete_session_at(&remote, tmp.path(), &idx).unwrap_err();
+        assert!(rerr.to_string().contains("remote"), "{rerr}");
+
+        // find_session_unique refuses ambiguous prefix
+        let list = vec![
+            mk_info("abcd1111-0000-0000-0000-000000000001", &outside, "codex"),
+            mk_info("abcd2222-0000-0000-0000-000000000002", &outside, "codex"),
+        ];
+        assert!(find_session_unique("abcd", &list).unwrap_err().to_string().contains("ambiguous"));
+        assert_eq!(find_session_unique("abcd1111", &list).unwrap().id, list[0].id);
+    }
+}
