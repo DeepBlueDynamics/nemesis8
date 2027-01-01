@@ -6789,6 +6789,8 @@ mod storage_modal_tests {
             remote_status: Vec::new(),
             agent_hosts: HashMap::new(),
             sess_click_map: Vec::new(),
+            pane_focused: true,
+            just_focused_at: None,
             storage: None,
             disk_telemetry: Some(DiskTelemetry {
                 runtime: "docker".to_string(),
