@@ -160,9 +160,134 @@ pub fn classify_mint_response(text: &str) -> Result<String, MintError> {
     }))
 }
 
+/// Outcome of verifying a locally stored `.n8/tokens/<agent_id>` credential
+/// against Hyperia's stateless `GET /api/identity/whoami` endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenVerify {
+    /// Hyperia confirmed this token is a `kind == "agent"` credential whose
+    /// `canonical_address` matches the expected `nemesis8/<agent_id>`.
+    Matches,
+    /// Hyperia rejected the token (`401`/`403` -> `None`) or reported a
+    /// different identity / non-agent kind (`Some(actual)`). The stored file
+    /// is poisoned or revoked and must NOT be reused for this agent.
+    Mismatch(Option<String>),
+    /// Sidecar could not be reached or returned an unexpected non-200/401
+    /// status (e.g. 5xx or older sidecar without the endpoint).
+    Unreachable,
+}
+
+/// Verify that a stored `hyp_agent_…` token actually belongs to
+/// `expected_identity` (`nemesis8/<agent_id>`) before reusing it on a
+/// `NameTaken` collision. Runs on a dedicated OS thread to stay safe inside
+/// an async tokio runtime (same rationale as [`mint_agent_token`]).
+pub fn verify_agent_token(token: &str, expected_identity: &str) -> TokenVerify {
+    let token = token.to_string();
+    let expected = expected_identity.to_string();
+    std::thread::spawn(move || verify_agent_token_blocking(&token, &expected))
+        .join()
+        .unwrap_or(TokenVerify::Unreachable)
+}
+
+fn verify_agent_token_blocking(token: &str, expected_identity: &str) -> TokenVerify {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return TokenVerify::Mismatch(None);
+    }
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_millis(2500))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return TokenVerify::Unreachable,
+    };
+    // Deliberately omit `?pane=` so pre-launch verification never emits
+    // spurious `identity_pane_mismatch` audit events before binding.
+    let resp = match client
+        .get("http://127.0.0.1:9800/api/identity/whoami")
+        .bearer_auth(tok)
+        .send()
+    {
+        Ok(r) => r,
+        Err(_) => return TokenVerify::Unreachable,
+    };
+    let status = resp.status().as_u16();
+    let body = resp.text().unwrap_or_default();
+    classify_whoami_response(status, &body, expected_identity)
+}
+
+/// Parse a `GET /api/identity/whoami` HTTP response and check that it
+/// identifies an `"agent"` whose `canonical_address` equals `expected_identity`.
+pub fn classify_whoami_response(status: u16, body: &str, expected_identity: &str) -> TokenVerify {
+    if status == 401 || status == 403 {
+        return TokenVerify::Mismatch(None);
+    }
+    if status != 200 {
+        return TokenVerify::Unreachable;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return TokenVerify::Unreachable;
+    };
+    let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+    let canonical = v
+        .get("canonical_address")
+        .and_then(|s| s.as_str())
+        .or_else(|| v.get("label").and_then(|s| s.as_str()))
+        .unwrap_or("");
+    if kind == "agent" && canonical.eq_ignore_ascii_case(expected_identity) {
+        return TokenVerify::Matches;
+    }
+    let actual = if canonical.is_empty() {
+        format!("kind={kind}")
+    } else if kind == "agent" {
+        canonical.to_string()
+    } else {
+        format!("{kind}:{canonical}")
+    };
+    TokenVerify::Mismatch(Some(actual))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_whoami_matches_and_rejects_foreign_or_revoked_tokens() {
+        let ok_body = r#"{"kind":"agent","canonical_address":"nemesis8/n8-perky-hare","label":"nemesis8/n8-perky-hare","principal":"agent:nemesis8/n8-perky-hare"}"#;
+        assert_eq!(
+            classify_whoami_response(200, ok_body, "nemesis8/n8-perky-hare"),
+            TokenVerify::Matches
+        );
+
+        // Regression: poisoned .n8/tokens/n8-perky-hare holding nemesis8/3dterminal's token.
+        let foreign_body = r#"{"kind":"agent","canonical_address":"nemesis8/3dterminal","label":"nemesis8/3dterminal","principal":"agent:nemesis8/3dterminal"}"#;
+        assert_eq!(
+            classify_whoami_response(200, foreign_body, "nemesis8/n8-perky-hare"),
+            TokenVerify::Mismatch(Some("nemesis8/3dterminal".to_string()))
+        );
+
+        // Non-agent token (e.g. pane token) must never pass even if label matches.
+        let pane_body = r#"{"kind":"pane","canonical_address":"nemesis8/n8-perky-hare","label":"nemesis8/n8-perky-hare"}"#;
+        assert_eq!(
+            classify_whoami_response(200, pane_body, "nemesis8/n8-perky-hare"),
+            TokenVerify::Mismatch(Some("pane:nemesis8/n8-perky-hare".to_string()))
+        );
+
+        // 401/403 means invalid or revoked token.
+        assert_eq!(
+            classify_whoami_response(401, r#"{"error":"unauthorized"}"#, "nemesis8/n8-perky-hare"),
+            TokenVerify::Mismatch(None)
+        );
+
+        // 5xx or non-JSON is treated as unreachable (caller must not reuse or delete).
+        assert_eq!(
+            classify_whoami_response(502, "Bad Gateway", "nemesis8/n8-perky-hare"),
+            TokenVerify::Unreachable
+        );
+        assert_eq!(
+            classify_whoami_response(404, "Not Found", "nemesis8/n8-perky-hare"),
+            TokenVerify::Unreachable
+        );
+    }
 
     #[test]
     fn sanitize_strips_non_alnum() {

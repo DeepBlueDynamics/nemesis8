@@ -2947,21 +2947,55 @@ pub enum IdentityClaim {
 /// host held pane tokens from it, and containers spoke to Hyperia as the pane
 /// that launched them.
 pub fn claim_hyperia_identity(env: &mut Vec<String>, agent_id: &str) -> IdentityClaim {
+    claim_hyperia_identity_with(
+        env,
+        agent_id,
+        &crate::paths::data_home(),
+        crate::hyperia::mint_agent_token,
+        crate::hyperia::verify_agent_token,
+    )
+}
+
+fn claim_hyperia_identity_with(
+    env: &mut Vec<String>,
+    agent_id: &str,
+    data_home: &std::path::Path,
+    mint: impl FnOnce(&str, Option<&str>) -> Result<String, crate::hyperia::MintError>,
+    verify: impl FnOnce(&str, &str) -> crate::hyperia::TokenVerify,
+) -> IdentityClaim {
     let Some(current) = hyperia_token_from_env(env) else {
         return IdentityClaim::HyperiaOff;
     };
     let identity = crate::hyperia::agent_identity_name(None, agent_id);
-    match crate::hyperia::mint_agent_token(&identity, Some(&current)) {
+    match mint(&identity, Some(&current)) {
         Ok(tok) => {
             set_hyperia_token(env, &tok);
             IdentityClaim::Minted
         }
         Err(crate::hyperia::MintError::NameTaken) => {
-            match stored_agent_token_at(&crate::paths::data_home(), agent_id) {
-                Some(tok) => {
-                    set_hyperia_token(env, &tok);
-                    IdentityClaim::Reused
-                }
+            match stored_agent_token_at(data_home, agent_id) {
+                Some(tok) => match verify(&tok, &identity) {
+                    crate::hyperia::TokenVerify::Matches => {
+                        set_hyperia_token(env, &tok);
+                        IdentityClaim::Reused
+                    }
+                    crate::hyperia::TokenVerify::Mismatch(actual) => {
+                        let actual_desc = actual.as_deref().unwrap_or("revoked/unknown");
+                        eprintln!(
+                            "[nemesis8] removing stale Hyperia token for {agent_id} \
+                             (belongs to {actual_desc}, expected {identity})"
+                        );
+                        let _ = std::fs::remove_file(
+                            data_home.join(".n8").join("tokens").join(agent_id),
+                        );
+                        IdentityClaim::NameTaken
+                    }
+                    crate::hyperia::TokenVerify::Unreachable => {
+                        // Do not blindly reuse an unverified token (and do not
+                        // delete the file on a transient verification error).
+                        IdentityClaim::NameTaken
+                    }
+                },
                 None => IdentityClaim::NameTaken,
             }
         }
@@ -3276,6 +3310,95 @@ mod identity_claim_tests {
         assert_eq!(stored_agent_token_at(&dir, "n8-empty"), None);
         assert_eq!(stored_agent_token_at(&dir, "n8-missing"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poisoned_token_belonging_to_foreign_identity_is_deleted_and_redrawn() {
+        use super::claim_hyperia_identity_with;
+        use crate::hyperia::{MintError, TokenVerify};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join(".n8").join("tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        let poisoned = tokens.join("n8-perky-hare");
+        std::fs::write(&poisoned, "hyp_agent_3dterminal_poisoned").unwrap();
+
+        let mut env = vec!["HYPERIA_AGENT_TOKEN=hyp_pane_launch".to_string()];
+        let chosen = choose_agent_name(
+            drawer(&["n8-perky-hare", "n8-fresh-otter"]),
+            free,
+            |name| {
+                claim_hyperia_identity_with(
+                    &mut env,
+                    name,
+                    dir.path(),
+                    |id, _| {
+                        if id == "nemesis8/n8-perky-hare" {
+                            Err(MintError::NameTaken)
+                        } else {
+                            Ok("hyp_agent_fresh_otter".to_string())
+                        }
+                    },
+                    |tok, expected| {
+                        assert_eq!(tok, "hyp_agent_3dterminal_poisoned");
+                        assert_eq!(expected, "nemesis8/n8-perky-hare");
+                        TokenVerify::Mismatch(Some("nemesis8/3dterminal".to_string()))
+                    },
+                )
+            },
+        );
+
+        assert_eq!(chosen, "n8-fresh-otter");
+        assert!(
+            !poisoned.exists(),
+            "poisoned token file must be deleted on identity mismatch"
+        );
+        assert!(
+            env.contains(&"HYPERIA_AGENT_TOKEN=hyp_agent_fresh_otter".to_string()),
+            "env={env:?}"
+        );
+    }
+
+    #[test]
+    fn verified_stored_token_is_reused_and_unreachable_verify_refuses_reuse() {
+        use super::claim_hyperia_identity_with;
+        use crate::hyperia::{MintError, TokenVerify};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join(".n8").join("tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        let own_file = tokens.join("n8-own");
+        std::fs::write(&own_file, "hyp_agent_own_valid").unwrap();
+
+        // When whoami confirms ownership, reuse succeeds and keeps the file.
+        let mut env = vec!["HYPERIA_AGENT_TOKEN=hyp_pane_launch".to_string()];
+        let claim = claim_hyperia_identity_with(
+            &mut env,
+            "n8-own",
+            dir.path(),
+            |_, _| Err(MintError::NameTaken),
+            |tok, expected| {
+                assert_eq!(tok, "hyp_agent_own_valid");
+                assert_eq!(expected, "nemesis8/n8-own");
+                TokenVerify::Matches
+            },
+        );
+        assert_eq!(claim, IdentityClaim::Reused);
+        assert!(env.contains(&"HYPERIA_AGENT_TOKEN=hyp_agent_own_valid".to_string()));
+        assert!(own_file.exists());
+
+        // When whoami is unreachable, refuse reuse (NameTaken) without deleting the file.
+        let mut env2 = vec!["HYPERIA_AGENT_TOKEN=hyp_pane_launch".to_string()];
+        let claim2 = claim_hyperia_identity_with(
+            &mut env2,
+            "n8-own",
+            dir.path(),
+            |_, _| Err(MintError::NameTaken),
+            |_, _| TokenVerify::Unreachable,
+        );
+        assert_eq!(claim2, IdentityClaim::NameTaken);
+        assert!(env2.contains(&"HYPERIA_AGENT_TOKEN=hyp_pane_launch".to_string()));
+        assert!(own_file.exists(), "transient verify failure must not delete token file");
     }
 }
 
