@@ -104,7 +104,6 @@ warning text.
 ## In-flight / parked
 
 - `mcp-bins/hyperia-cli.js` working-tree diff — #75, not n8-agent-owned.
-- **`feat/klaussy`** — another agent's MCP-server feature, parked verbatim.
 - **`feat/sigil-toolhost`** (worktree `../nemesis8-sigil`) — Phase-0 Sigil
   router seam, implemented + gated, uncommitted by design; blocked on Sigil
   contract decisions (see `docs/plans/sigil-integration.md`).

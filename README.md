@@ -4,7 +4,7 @@
 
 One binary. Eleven providers. A fleet you can actually see.
 
-[nemesis8.nuts.services](https://nemesis8.nuts.services)
+[deepbluedynamics.com/nemesis](https://deepbluedynamics.com/nemesis)
 
 An open source project from [DeepBlue Dynamics](https://github.com/deepbluedynamics/), which builds open source agentic tooling for the marine electronics market. DeepBlue's promise: agents and people can ask questions of a boat's instruments, logs and documents, on board and without a connection.
 
@@ -20,12 +20,12 @@ Your agents get superpowers. Your laptop keeps its boundaries. Everything that h
 
 **Windows:**
 ```powershell
-powershell -c "irm https://nemesis8.nuts.services/install.ps1 | iex"
+powershell -c "irm https://deepbluedynamics.com/nemesis8/install.ps1 | iex"
 ```
 
 **Linux / macOS:**
 ```bash
-curl -fsSL https://nemesis8.nuts.services/install.sh | sh
+curl -fsSL https://deepbluedynamics.com/nemesis8/install.sh | sh
 ```
 
 **From source:** `cargo install --path .`
@@ -63,8 +63,8 @@ Containers are detached from their terminals. Close the pane, kill the terminal,
 | **codex** | OpenAI Codex CLI |
 | **claude** | Claude Code |
 | **antigravity** | Google's Antigravity (`agy`) |
-| **grok** | xAI Grok Build — with telemetry/codebase-upload **hard-disabled**; private repos stay private |
-| **opencode** | OpenCode — multi-backend, first-class **local models via Ollama** (GLM, Qwen, Gemma… auto-enumerated, defaultable) |
+| **grok** | xAI Grok Build (Grok 4.6) — `--model`, device-code login; telemetry/codebase-upload **hard-disabled** |
+| **opencode** | OpenCode — multi-backend, first-class **local models via Ollama** (GLM, Qwen, Gemma… auto-enumerated, defaultable) + **AWS Bedrock / Amazon Ergo** ([docs/aws-bedrock.md](docs/aws-bedrock.md)) |
 | **hermes** | Nous Research Hermes |
 | **pi** | Pi coding agent |
 | **sakana** | codex driving Sakana Fugu (1M-token context) |
@@ -80,11 +80,20 @@ Per-provider model defaults without cross-contamination: `OPENCODE_DEFAULT_MODEL
 
 ## The fleet sees everything
 
-`n8 serve` runs the gateway (port **9801**): HTTP API, trigger scheduler, and an agent control plane reconciled against live containers every ~10s — hand-started containers included.
+Every agent is instrumented **from the inside**. A monitor in each container streams a structured event per action to the gateway — no agent cooperation, no provider support, no code changes required — so you get a live, searchable record of *what every agent is actually doing*:
 
-- **`/fleet`** — live dashboard: every agent's CPU/mem (real container stats), network, tokens/sec, tool calls as they happen, and a full-text-searchable event stream (BM25, streaming over SSE)
+- **Tool calls** — which MCP tool, with which arguments, the moment it fires
+- **File writes** — every edit through the file tools, down to the line: path, lines added/removed, bytes before/after
+- **Filesystem changes** — created / modified / deleted anywhere under `/workspace`, from *any* source (the agent's shell, a compiler, a script) — not just the tools it's "supposed" to use
+- **Resources** — real per-container CPU, memory, and network throughput, sampled continuously
+- **Tokens & sessions** — usage per turn, and the real transcript each agent is running
+
+`n8 serve` runs the gateway (port **9801**): HTTP API, trigger scheduler, and a control plane reconciled against live containers every ~10s — hand-started containers included. The event stream is indexed for **full-text search** (BM25, streaming over SSE) and, with Lume on, lands in a **telemetry store you can query with SQL** — "every file agent X touched", "who deleted anything under `src/`", "which tools fired in the last minute", across the whole fleet.
+
+- **`/fleet`** — live dashboard: every agent's stats, network, tokens/sec, and tool + file activity as it happens, over the searchable stream
 - **`POST /mcp`** — the same fleet as MCP tools (`fleet_status`, `agent_events`, `agent_net`, `telemetry_health`), stateless streamable-HTTP: point any MCP client at it and ask n8 what its agents are doing
 - **`n8 agents`** — list / spawn / kill across the fleet from the CLI
+- **Multi-machine** — a control room aggregates agents across your boxes, not just one host
 
 | Route | What |
 |---|---|
@@ -214,4 +223,4 @@ Shipping has four channels (host binary, base image, container internals, instal
 
 ---
 
-[Website](https://nemesis8.nuts.services) · [GitHub](https://github.com/DeepBlueDynamics/nemesis8) · [Deep Blue Dynamics](https://github.com/DeepBlueDynamics)
+[Website](https://deepbluedynamics.com/nemesis) · [GitHub](https://github.com/DeepBlueDynamics/nemesis8) · [Deep Blue Dynamics](https://github.com/DeepBlueDynamics)
