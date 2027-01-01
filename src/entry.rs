@@ -2602,7 +2602,12 @@ fn write_provider_config_with_dirs(
                 }
             }
 
-            std::fs::write(&settings_path, serde_json::to_string_pretty(&doc)?)?;
+            let mut content = serde_json::to_string_pretty(&doc)?;
+            let alias = host_gateway_alias();
+            if alias != "host.docker.internal" && content.contains("host.docker.internal") {
+                content = content.replace("host.docker.internal", alias);
+            }
+            std::fs::write(&settings_path, content)?;
         } else {
             // TOML
             let mut doc = if settings_path.is_file() {
@@ -2625,7 +2630,12 @@ fn write_provider_config_with_dirs(
                 }
             }
 
-            std::fs::write(&settings_path, doc.to_string())?;
+            let mut content = doc.to_string();
+            let alias = host_gateway_alias();
+            if alias != "host.docker.internal" && content.contains("host.docker.internal") {
+                content = content.replace("host.docker.internal", alias);
+            }
+            std::fs::write(&settings_path, content)?;
         }
 
         for extra in &spec.hooks.extra_config_files {

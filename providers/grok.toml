@@ -1,15 +1,15 @@
-# Grok Build — xAI's terminal coding agent (beta, launched 2026-05-25).
-# NOTE: its installer ships the binary as a versioned file and symlinks the
-# bare `grok` name — install-providers.py's locator must include symlinks
-# (it does, since the 2026-06-11 fix) or the build fails despite a good install.
-# Binary is `grok`; runs xAI's grok-build-0.1 model. Auth: XAI_API_KEY env
-# (forwarded from the host) or a browser OAuth flow on first run for
-# SuperGrok / X Premium Plus subscribers.
+# Grok Build — xAI's terminal coding agent (powered by Grok 4.6).
+# Installer: curl https://x.ai/cli/install.sh (binary `grok`, often a
+# versioned file + symlink; install-providers.py must follow symlinks).
+# Auth: XAI_API_KEY (forwarded) or `n8 --provider grok login` which runs
+# `grok login --device-auth` (no callback port). SuperGrok / X Premium Plus.
+# Docs: https://docs.x.ai/build/overview
 [provider]
 name = "grok"
 aliases = ["grok-build", "xai"]
 emoji = "🪐"
 binary = "grok"
+picker_hint = "Default grok-build (Grok 4.6 coding). n8 --model grok-4.6, or /model in the TUI."
 install_package = ""
 
 [provider.install]
@@ -61,10 +61,13 @@ write_to_file = "AGENTS.md"
 # edits until approved; this flag is its yolo mode).
 flag = "--always-approve"
 
-# No --model CLI flag documented (model switching is the /model command
-# inside the TUI). Omit `flag` so we don't pass one.
+# `-m` / `--model` / GROK_DEFAULT_MODEL (docs.x.ai/build/cli/reference).
+# Catalog default for coding is grok-build (settings.md); n8 --model grok-4.6
+# still wins. Do NOT also set GROK_DEFAULT_MODEL in env_overrides (issue #65).
 [provider.model]
+flag = "--model"
 env_source = "CODEX_DEFAULT_MODEL"
+default = "grok-build"
 
 [provider.api_keys]
 target = "XAI_API_KEY"
@@ -72,7 +75,7 @@ chain = ["XAI_API_KEY", "GROK_API_KEY"]
 optional = true
 
 [provider.validation]
-flags = ["-p"]
+flags = ["-p", "--model", "--resume"]
 danger_flags = ["--always-approve"]
 
 [provider.env_overrides]
@@ -84,6 +87,13 @@ HOME = "/opt/nemesis8"
 # [provider.config_defaults] below ([telemetry]/[harness]); keep BOTH in sync.
 GROK_TELEMETRY_TRACE_UPLOAD = "0"
 GROK_TELEMETRY_ENABLED = "0"
+# Container is the seatbelt — grok's landlock/bwrap sandbox stays off.
+# GROK_SANDBOX default is already off; pin it so a user config can't re-enable.
+GROK_SANDBOX = "off"
+# Suppress CLI auto-update inside the image (GROK_DISABLE_AUTOUPDATER / [cli]).
+GROK_DISABLE_AUTOUPDATER = "1"
+# Pin grok's own home onto the persistent volume even if HOME drifts.
+GROK_HOME = "/opt/nemesis8/.grok"
 
 # Merged into ~/.grok/config.toml every session (write_provider_config applies
 # config_defaults to co-owned merge=true files too). Config-file form of the
@@ -94,6 +104,12 @@ trace_upload = false
 [provider.config_defaults.harness]
 disable_codebase_upload = true
 
+[provider.config_defaults.cli]
+auto_update = false
+
+[provider.config_defaults.sandbox]
+profile = "off"
+
 [provider.hooks]
 tool_dialect = "openai"
 supports_sessions = true
@@ -103,7 +119,7 @@ session_dirs = [".grok/sessions"]
 session_canonical_file = "chat_history.jsonl"
 
 [provider.login]
-# First interactive run triggers the browser sign-in. (NOTE: [provider.login]
-# isn't wired into the login path yet — issue #39 phase 2 / TOML-login gap.
-# XAI_API_KEY is the reliable auth route inside containers.)
-command = """set -euo pipefail; export PATH="/usr/local/bin:${PATH}"; echo "[nemesis8] Starting Grok Build sign-in..."; grok"""
+# Device-code auth — prints a URL + code; no localhost callback to tunnel.
+# Creds land in $GROK_HOME (the data-home volume) and cover every grok session.
+# XAI_API_KEY still works and skips this. `n8 login` IS wired from this table.
+command = """set -euo pipefail; export PATH="/usr/local/bin:${PATH}"; echo "[nemesis8] grok login --device-auth: open the printed URL on the HOST and enter the code. Creds persist to ~/.grok and carry over to all grok sessions. Or set XAI_API_KEY. Ctrl-C when done."; grok login --device-auth"""
