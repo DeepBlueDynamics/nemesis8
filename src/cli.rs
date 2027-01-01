@@ -268,8 +268,12 @@ pub enum Command {
     /// Store API credentials for the current provider
     Login,
 
-    /// List recent sessions, or full-text search transcript content with a query
+    /// List recent sessions, search transcripts, or delete a saved session
+    #[command(args_conflicts_with_subcommands = true)]
     Sessions {
+        /// Optional subcommand (e.g. `delete <id>`)
+        #[command(subcommand)]
+        action: Option<SessionsAction>,
         /// Query: BM25 full-text search across transcript content, plus
         /// id/workspace substring match. Omit to list recent sessions.
         query: Option<String>,
@@ -604,6 +608,16 @@ pub enum ScheduleCmd {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum SessionsAction {
+    /// Permanently delete a local session's saved data (requires double confirmation)
+    #[command(visible_alias = "rm")]
+    Delete {
+        /// Session ID — full UUID, or an unambiguous prefix/suffix
+        id: String,
+    },
+}
+
 #[derive(Subcommand)]
 pub enum MountAction {
     /// Add a mount point to the config
@@ -778,5 +792,29 @@ mod tests {
         assert!(parse(&["nemesis8", "mcp", "list"]).is_ok());
         assert!(parse(&["nemesis8", "mcp", "add", "/tmp/tool.py"]).is_ok());
         assert!(parse(&["nemesis8", "mcp", "remove", "tool.py"]).is_ok());
+    }
+
+    #[test]
+    fn test_sessions_search_and_delete_parse() {
+        let list = parse(&["nemesis8", "sessions"]).unwrap();
+        assert!(matches!(list.command, Some(Command::Sessions { action: None, query: None, json: false })));
+
+        let search = parse(&["nemesis8", "sessions", "myquery", "--json"]).unwrap();
+        assert!(matches!(
+            search.command,
+            Some(Command::Sessions { action: None, query: Some(ref q), json: true }) if q == "myquery"
+        ));
+
+        let del = parse(&["nemesis8", "sessions", "delete", "abc12345"]).unwrap();
+        assert!(matches!(
+            del.command,
+            Some(Command::Sessions { action: Some(SessionsAction::Delete { ref id }), .. }) if id == "abc12345"
+        ));
+
+        let rm = parse(&["nemesis8", "sessions", "rm", "abc12345"]).unwrap();
+        assert!(matches!(
+            rm.command,
+            Some(Command::Sessions { action: Some(SessionsAction::Delete { ref id }), .. }) if id == "abc12345"
+        ));
     }
 }
